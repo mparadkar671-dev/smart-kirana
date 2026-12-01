@@ -13,6 +13,7 @@ import { BatchFifoService, ExpiryAlertItem } from '../../services/batchFifoServi
 import { getActiveShopId } from '../../services/tenantManager';
 import { filterProductsForBusiness } from '../../utils/businessFirewall';
 import { kiranaDb, getActiveDb } from '../../db/db';
+import { useAuth } from '../../context/AuthContext';
 import { formatINR, roundCurrency, roundQty, toPaise, toRupees } from '../../utils/math';
 import { playBarcodeBeep, playPaymentSuccessChime } from '../../utils/sound';
 import {
@@ -85,6 +86,7 @@ export const POSView: React.FC<POSViewProps> = ({
   shopProfile,
   onCheckoutComplete,
 }) => {
+  const { canEditData } = useAuth();
   const activeBusinessType: BusinessType = shopProfile?.business_type || 'KIRANA_RETAIL';
   const activeShopId = shopProfile?.id || getActiveShopId(activeBusinessType);
   const todayDateStr = getLocalTodayDateString();
@@ -1425,11 +1427,16 @@ export const POSView: React.FC<POSViewProps> = ({
           </div>
 
           {/* Checkout Action Buttons (REQ-09) */}
+          {!canEditData && (
+            <div className="p-2 rounded-lg bg-amber-500/15 border border-amber-500/30 text-[11px] font-bold text-amber-700 dark:text-amber-300 text-center">
+              👁️ Spectator Mode (Read-Only): Only Owner can complete billing
+            </div>
+          )}
           <div className="grid grid-cols-2 gap-2 pt-1">
             {/* Cash Checkout (F8) */}
             <button
               type="button"
-              disabled={activeCart.items.length === 0}
+              disabled={!canEditData || activeCart.items.length === 0}
               data-testid="cash-checkout-btn"
               onClick={handleWalkInCashCheckout}
               className="py-3 px-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 text-white rounded-xl text-xs font-bold shadow-md transition flex flex-col items-center justify-center gap-0.5 active:scale-95"
@@ -1444,7 +1451,7 @@ export const POSView: React.FC<POSViewProps> = ({
             {/* Udhari Checkout (F9) */}
             <button
               type="button"
-              disabled={activeCart.items.length === 0}
+              disabled={!canEditData || activeCart.items.length === 0}
               data-testid="udhari-checkout-btn"
               onClick={() => setIsUdhariModalOpen(true)}
               className="py-3 px-2 bg-amber-600 hover:bg-amber-700 disabled:opacity-40 text-white rounded-xl text-xs font-bold shadow-md transition flex flex-col items-center justify-center gap-0.5 active:scale-95"
@@ -1459,7 +1466,7 @@ export const POSView: React.FC<POSViewProps> = ({
             {/* Dynamic UPI QR Modal Button (F7) */}
             <button
               type="button"
-              disabled={activeCart.items.length === 0}
+              disabled={!canEditData || activeCart.items.length === 0}
               data-testid="upi-checkout-btn"
               onClick={() => setIsUpiModalOpen(true)}
               className="col-span-2 py-2.5 bg-blue-800 hover:bg-blue-900 disabled:opacity-40 text-white rounded-xl text-xs font-bold shadow-sm transition flex items-center justify-center gap-2"

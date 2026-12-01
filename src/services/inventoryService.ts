@@ -1,9 +1,10 @@
 import { db, kiranaDb, homemadeDb } from '../db/db';
-import { Product, InventoryLog, ExpenseAndDrawing, UnitType, InventoryReason, BusinessType } from '../types';
+import { Product, InventoryLog, InventoryLot, ExpenseAndDrawing, UnitType, InventoryReason, BusinessType } from '../types';
 import { roundQty, roundCurrency, calculateProfitMarginPercent } from '../utils/math';
 import { generateUniqueStoreBarcode } from '../utils/barcodeGenerator';
 import { getHomemadeShopId, getBaseKiranaShopId, getActiveBusinessType, isHomemadeShopId } from '../utils/businessFirewall';
 import { cloudSyncService } from './cloudSyncService';
+import { assertCanWrite } from './tenantManager';
 
 const DELETED_PRODUCTS_STORAGE_KEY = 'kirana_deleted_product_ids';
 
@@ -92,6 +93,7 @@ export class InventoryService {
    * Creates a new product and immediately records initial stock in inventory_logs
    */
   static async createProduct(input: CreateProductInput): Promise<Product> {
+    assertCanWrite('add new products');
     const id = `prod-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
     let barcode = input.barcode?.trim() || '';
     if (!barcode) {
@@ -208,6 +210,7 @@ export class InventoryService {
    * Updates an existing product and logs adjustments if stock changes manually
    */
   static async updateProduct(productId: string, updates: Partial<CreateProductInput>): Promise<void> {
+    assertCanWrite('edit products');
     let finalUpdatedProduct: Product | null = null;
 
     await db.transaction('rw', [db.products, db.inventory_logs, db.sync_outbox], async () => {
@@ -345,6 +348,7 @@ export class InventoryService {
    * Bulk deletes multiple products atomically across kiranaDb, homemadeDb, sync_outbox, and Supabase
    */
   static async bulkDeleteProducts(productIds: string[]): Promise<void> {
+    assertCanWrite('delete products');
     if (!productIds || productIds.length === 0) return;
 
     const targetSet = new Set(productIds);
@@ -469,32 +473,76 @@ export class InventoryService {
     reasonType?: 'PURCHASE_IN' | 'BATCH_MADE_IN';
     notes?: string;
   }): Promise<{ product: Product; log: InventoryLog }> {
+    assertCanWrite('restock inventory');
     if (params.qty <= 0) throw new Error('Restock quantity must be positive');
 
     let updatedProduct!: Product;
     let newLog!: InventoryLog;
 
-    await db.transaction('rw', [db.products, db.inventory_logs, db.sync_outbox], async () => {
+    await db.transaction('rw', [db.products, db.inventory_logs, db.inventory_lots, db.sync_outbox], async () => {
       const product = await db.products.get(params.productId);
       if (!product) throw new Error(`Product not found: ${params.productId}`);
 
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
       const cost = params.unitCost !== undefined && params.unitCost > 0
         ? roundCurrency(params.unitCost)
         : product.purchase_price;
 
       const newStock = roundQty(product.current_stock + params.qty);
+      const effectiveLoanId = params.loanAccountId !== undefined ? (params.loanAccountId || null) : null;
+
+      // Preserve any existing un-lotted shelf stock as an OWN_CAPITAL opening lot
+      // so old shelf stock is NEVER mixed into loan amounts and sells FIRST via FIFO.
+      const existingLots = await db.inventory_lots.where('product_id').equals(params.productId).toArray();
+      const existingLotRemaining = roundQty(
+        existingLots.reduce((sum, lot) => sum + Math.max(0, Number(lot.remaining_qty) || 0), 0)
+      );
+      const unlottedExistingStock = roundQty(Math.max(0, (Number(product.current_stock) || 0) - existingLotRemaining));
+
+      if (unlottedExistingStock > 0) {
+        const openingLot: InventoryLot = {
+          id: `lot-open-${nowMs - 1000}-${Math.random().toString(36).substring(2, 6)}`,
+          shop_id: product.shop_id || 'current_shop',
+          business_type: product.business_type || 'KIRANA_RETAIL',
+          product_id: params.productId,
+          funding_source: 'OWN_CAPITAL',
+          loan_account_id: null,
+          initial_qty: unlottedExistingStock,
+          remaining_qty: unlottedExistingStock,
+          unit_cost: product.purchase_price,
+          supplier_name: product.last_supplier_name || 'Opening Shelf Stock',
+          reference_log_id: null,
+          created_at: new Date(nowMs - 1000).toISOString(),
+          updated_at: nowIso,
+        };
+        await db.inventory_lots.add(openingLot);
+        await db.queueSync(
+          { table_name: 'inventory_lots', operation: 'INSERT', payload: openingLot as unknown as Record<string, unknown>, shop_id: openingLot.shop_id },
+          db.sync_outbox
+        );
+      }
 
       const updates: Partial<Product> = {
         current_stock: newStock,
         purchase_price: cost,
-        updated_at: new Date().toISOString(),
+        updated_at: nowIso,
       };
 
       if (params.supplierName && params.supplierName.trim()) {
         updates.last_supplier_name = params.supplierName.trim();
       }
       if (params.loanAccountId !== undefined) {
-        updates.loan_account_id = params.loanAccountId || null;
+        if (effectiveLoanId) {
+          updates.loan_account_id = effectiveLoanId;
+          updates.is_loan_funded = true;
+        } else {
+          const hasActiveLoanLot = existingLots.some((l) => l.funding_source === 'LOAN' && Number(l.remaining_qty) > 0);
+          if (!hasActiveLoanLot) {
+            updates.loan_account_id = null;
+            updates.is_loan_funded = false;
+          }
+        }
       }
 
       await db.products.update(params.productId, updates);
@@ -503,8 +551,9 @@ export class InventoryService {
         db.sync_outbox
       );
 
+      const logId = `log-${nowMs}-${Math.random().toString(36).substring(2, 6)}`;
       newLog = {
-        id: `log-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+        id: logId,
         shop_id: product.shop_id || 'current_shop',
         business_type: product.business_type || 'KIRANA_RETAIL',
         product_id: params.productId,
@@ -512,13 +561,14 @@ export class InventoryService {
         reason_type: params.reasonType || 'PURCHASE_IN',
         unit_cost_at_time: cost,
         reference_id: null,
-        loan_account_id: params.loanAccountId !== undefined ? (params.loanAccountId || null) : (product.loan_account_id || null),
+        loan_account_id: effectiveLoanId,
+        is_loan_funded: Boolean(effectiveLoanId),
         notes:
           params.notes?.trim() ||
           (params.reasonType === 'BATCH_MADE_IN'
             ? `🍳 Fresh Batch Made Today (+${params.qty} ${product.unit_type})`
             : `Restocked +${params.qty} from ${updates.last_supplier_name || product.last_supplier_name}`),
-        created_at: new Date().toISOString(),
+        created_at: nowIso,
       };
 
       await db.inventory_logs.add(newLog);
@@ -526,9 +576,34 @@ export class InventoryService {
         { table_name: 'inventory_logs', operation: 'INSERT', payload: newLog as unknown as Record<string, unknown>, shop_id: newLog.shop_id },
         db.sync_outbox
       );
+
+      const newLot: InventoryLot = {
+        id: `lot-${nowMs}-${Math.random().toString(36).substring(2, 6)}`,
+        shop_id: product.shop_id || 'current_shop',
+        business_type: product.business_type || 'KIRANA_RETAIL',
+        product_id: params.productId,
+        funding_source: effectiveLoanId ? 'LOAN' : 'OWN_CAPITAL',
+        loan_account_id: effectiveLoanId,
+        initial_qty: roundQty(params.qty),
+        remaining_qty: roundQty(params.qty),
+        unit_cost: cost,
+        supplier_name: updates.last_supplier_name || product.last_supplier_name || null,
+        reference_log_id: logId,
+        created_at: nowIso,
+        updated_at: nowIso,
+      };
+      await db.inventory_lots.add(newLot);
+      await db.queueSync(
+        { table_name: 'inventory_lots', operation: 'INSERT', payload: newLot as unknown as Record<string, unknown>, shop_id: newLot.shop_id },
+        db.sync_outbox
+      );
+
       updatedProduct = { ...product, ...updates };
     });
 
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('kirana-db-updated', { detail: { table: 'inventory_lots', id: params.productId } }));
+    }
     cloudSyncService.flushOutbox().catch(() => {});
     return { product: updatedProduct, log: newLog };
   }
@@ -544,26 +619,45 @@ export class InventoryService {
     reasonType: 'SELF_USE_OUT' | 'DAMAGE_EXPIRED_OUT' | 'AUDIT_ADJUST';
     notes?: string;
   }): Promise<{ product: Product; log: InventoryLog; expense?: ExpenseAndDrawing }> {
+    assertCanWrite('adjust stock');
     if (params.qty <= 0) throw new Error('Stock out quantity must be positive');
 
     let updatedProduct!: Product;
     let newLog!: InventoryLog;
     let newExpense: ExpenseAndDrawing | undefined;
 
-    await db.transaction('rw', [db.products, db.inventory_logs, db.expenses_and_drawings, db.sync_outbox], async () => {
+    await db.transaction('rw', [db.products, db.inventory_logs, db.inventory_lots, db.expenses_and_drawings, db.sync_outbox], async () => {
       const product = await db.products.get(params.productId);
       if (!product) throw new Error(`Product not found: ${params.productId}`);
 
       const newStock = roundQty(product.current_stock - params.qty);
+      const nowIso = new Date().toISOString();
 
       await db.products.update(params.productId, {
         current_stock: newStock,
-        updated_at: new Date().toISOString(),
+        updated_at: nowIso,
       });
       await db.queueSync(
         { table_name: 'products', operation: 'UPDATE', payload: { id: params.productId, current_stock: newStock }, shop_id: product.shop_id },
         db.sync_outbox
       );
+
+      // FIFO deduction from inventory_lots (Own Capital / oldest lots first)
+      const activeLots = (await db.inventory_lots.where('product_id').equals(params.productId).toArray())
+        .filter((l) => Number(l.remaining_qty) > 0)
+        .sort((a, b) => a.created_at.localeCompare(b.created_at));
+      let remainingToDeduct = roundQty(params.qty);
+      for (const lot of activeLots) {
+        if (remainingToDeduct <= 0) break;
+        const take = roundQty(Math.min(Number(lot.remaining_qty), remainingToDeduct));
+        const nextRemaining = roundQty(Number(lot.remaining_qty) - take);
+        await db.inventory_lots.update(lot.id, { remaining_qty: nextRemaining, updated_at: nowIso });
+        await db.queueSync(
+          { table_name: 'inventory_lots', operation: 'UPDATE', payload: { id: lot.id, remaining_qty: nextRemaining, updated_at: nowIso }, shop_id: lot.shop_id || product.shop_id },
+          db.sync_outbox
+        );
+        remainingToDeduct = roundQty(remainingToDeduct - take);
+      }
 
       let linkedExpenseId: string | null = null;
 
@@ -609,6 +703,9 @@ export class InventoryService {
       updatedProduct = { ...product, current_stock: newStock, updated_at: new Date().toISOString() };
     });
 
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('kirana-db-updated', { detail: { table: 'inventory_lots', id: params.productId } }));
+    }
     cloudSyncService.flushOutbox().catch(() => {});
     return { product: updatedProduct, log: newLog, expense: newExpense };
   }

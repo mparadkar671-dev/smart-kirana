@@ -4,6 +4,7 @@ import {
   SalesInvoice,
   SaleItem,
   InventoryLog,
+  SaleItemLotAllocation,
   KhataTransaction,
   DailyGallaSession,
   Customer,
@@ -15,7 +16,7 @@ import {
   BusinessType,
 } from '../types';
 import { roundCurrency, roundQty, toPaise, toRupees } from '../utils/math';
-import { getActiveShopId, getActiveBusinessType } from './tenantManager';
+import { getActiveShopId, getActiveBusinessType, assertCanWrite } from './tenantManager';
 import { cloudSyncService } from './cloudSyncService';
 
 export interface CartItemInput {
@@ -95,6 +96,7 @@ export class BillingService {
     saleItems: SaleItem[];
     customer?: Customer;
   }> {
+    assertCanWrite('process sales billing');
     if (!params.items || params.items.length === 0) {
       throw new Error('Cannot checkout with an empty cart');
     }
@@ -232,6 +234,8 @@ export class BillingService {
         db.daily_galla_sessions,
         db.sync_outbox,
         db.production_batches,
+        db.inventory_lots,
+        db.sale_item_lot_allocations,
       ],
       async () => {
         // 1. Insert Sales Invoice
@@ -241,7 +245,86 @@ export class BillingService {
           db.sync_outbox
         );
 
-        // 2. Insert Sale Items
+        // 2. FIFO Inventory Lot Allocation (Own-Capital sells FIRST before Loan-Funded stock)
+        const lotAllocations: SaleItemLotAllocation[] = [];
+        for (const it of saleItems) {
+          const allProductLots = (await db.inventory_lots.where('product_id').equals(it.product_id).toArray())
+            .filter((l) => Number(l.remaining_qty) > 0)
+            .sort((a, b) => {
+              const cmp = a.created_at.localeCompare(b.created_at);
+              if (cmp !== 0) return cmp;
+              if (a.funding_source === b.funding_source) return 0;
+              return a.funding_source === 'OWN_CAPITAL' ? -1 : 1;
+            });
+
+          if (allProductLots.length > 0) {
+            let needed = roundQty(it.qty);
+            let loanQtyTaken = 0;
+            let firstLoanId: string | null = null;
+
+            for (const lot of allProductLots) {
+              if (needed <= 0) break;
+              const take = roundQty(Math.min(Number(lot.remaining_qty), needed));
+              if (take <= 0) continue;
+
+              const nextRemaining = roundQty(Number(lot.remaining_qty) - take);
+              await db.inventory_lots.update(lot.id, {
+                remaining_qty: nextRemaining,
+                updated_at: nowIso,
+              });
+              await db.queueSync(
+                {
+                  table_name: 'inventory_lots',
+                  operation: 'UPDATE',
+                  payload: { id: lot.id, remaining_qty: nextRemaining, updated_at: nowIso },
+                  shop_id: lot.shop_id || it.shop_id,
+                },
+                db.sync_outbox
+              );
+
+              if (lot.funding_source === 'LOAN' && lot.loan_account_id) {
+                loanQtyTaken = roundQty(loanQtyTaken + take);
+                if (!firstLoanId) firstLoanId = lot.loan_account_id;
+              }
+
+              const alloc: SaleItemLotAllocation = {
+                id: `alloc-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
+                shop_id: it.shop_id,
+                business_type: it.business_type,
+                sale_item_id: it.id,
+                invoice_id: invoice.id,
+                product_id: it.product_id,
+                lot_id: lot.id,
+                funding_source: lot.funding_source,
+                loan_account_id: lot.loan_account_id || null,
+                qty_allocated: take,
+                unit_cost: Number(lot.unit_cost) || it.unit_purchase_cost,
+                unit_selling_price: it.unit_selling_price,
+                revenue_amount: roundCurrency(take * it.unit_selling_price),
+                cogs_amount: roundCurrency(take * (Number(lot.unit_cost) || it.unit_purchase_cost)),
+                created_at: nowIso,
+              };
+              lotAllocations.push(alloc);
+              needed = roundQty(needed - take);
+            }
+
+            // Update saleItem loan flags accurately based on actual lot consumption
+            it.loan_account_id = firstLoanId;
+            it.is_loan_funded = loanQtyTaken > 0;
+          }
+        }
+
+        if (lotAllocations.length > 0) {
+          await db.sale_item_lot_allocations.bulkAdd(lotAllocations);
+          for (const alloc of lotAllocations) {
+            await db.queueSync(
+              { table_name: 'sale_item_lot_allocations', operation: 'INSERT', payload: alloc as unknown as Record<string, unknown>, shop_id: alloc.shop_id },
+              db.sync_outbox
+            );
+          }
+        }
+
+        // 2b. Insert Sale Items
         await db.sale_items.bulkAdd(saleItems);
         for (const it of saleItems) {
           await db.queueSync(
@@ -393,6 +476,9 @@ export class BillingService {
       }
     );
 
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('kirana-db-updated', { detail: { table: 'sales_invoices', id: invoice.id } }));
+    }
     cloudSyncService.flushOutbox().catch(() => {});
     return { invoice, saleItems, customer: updatedCustomer };
   }
@@ -415,6 +501,7 @@ export class BillingService {
     userRole: UserRole;
     cloneToActiveCart?: boolean;
   }): Promise<{ creditNote: CreditNote; invoice: SalesInvoice; restoredItems: SaleItem[] }> {
+    assertCanWrite('process sales returns');
     if (params.userRole !== 'OWNER' && params.userRole !== 'MANAGER') {
       throw new Error('Unauthorized: Only Store Owner or Manager can authorize a sales return or credit note');
     }
@@ -603,6 +690,9 @@ export class BillingService {
       }
     }
 
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('kirana-db-updated', { detail: { table: 'sales_invoices', id: updatedInvoice.id } }));
+    }
     cloudSyncService.flushOutbox().catch(() => {});
     return { creditNote, invoice: updatedInvoice, restoredItems: itemsToRestore };
   }

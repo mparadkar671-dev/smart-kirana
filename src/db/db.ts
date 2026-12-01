@@ -16,6 +16,8 @@ import {
   SalesReturnReason,
   Wholesaler,
   LoanAccount,
+  InventoryLot,
+  SaleItemLotAllocation,
   AdvanceOrder,
   BusinessType,
   BusinessWorkspaceRecord,
@@ -72,6 +74,8 @@ export class KiranaDatabase extends Dexie {
   credit_notes!: EntityTable<CreditNote, 'id'>;
   wholesalers!: EntityTable<Wholesaler, 'id'>;
   loan_accounts!: EntityTable<LoanAccount, 'id'>;
+  inventory_lots!: EntityTable<InventoryLot, 'id'>;
+  sale_item_lot_allocations!: EntityTable<SaleItemLotAllocation, 'id'>;
   advance_orders!: EntityTable<AdvanceOrder, 'id'>;
   business_workspaces!: EntityTable<BusinessWorkspaceRecord, 'business_type'>;
   production_batches!: EntityTable<ProductionBatch, 'id'>;
@@ -287,6 +291,31 @@ export class KiranaDatabase extends Dexie {
       security_audit_logs: 'id, shop_id, business_type, [shop_id+business_type], event_type, timestamp',
     });
 
+    this.version(14).stores({
+      products: 'id, shop_id, business_type, [shop_id+business_type], barcode, short_code, name, marathi_name, search_keywords, category, is_quick_tap, wholesaler_id, loan_account_id, updated_at',
+      inventory_logs: 'id, shop_id, business_type, [shop_id+business_type], product_id, reason_type, reference_id, loan_account_id, created_at',
+      customers: 'id, shop_id, business_type, [shop_id+business_type], phone, name, current_udhari_balance, created_at',
+      sales_invoices: 'id, shop_id, business_type, [shop_id+business_type], invoice_number, customer_id, payment_mode, status, credit_note_number, created_at',
+      sale_items: 'id, shop_id, business_type, [shop_id+business_type], invoice_id, product_id, loan_account_id',
+      khata_transactions: 'id, shop_id, business_type, [shop_id+business_type], customer_id, entry_type, invoice_id, payment_channel, created_at',
+      expenses_and_drawings: 'id, shop_id, business_type, [shop_id+business_type], entry_type, category, paid_via, created_at',
+      daily_galla_sessions: 'id, shop_id, business_type, [shop_id+business_type], [shop_id+session_date], session_date, created_at',
+      shop_profile: 'id, shop_id, invite_code, business_type',
+      store_users: 'id, user_id, email, role, shop_id, created_at',
+      sync_outbox: 'id, table_name, shop_id, status, created_at, retry_count',
+      credit_notes: 'id, shop_id, credit_note_number, original_invoice_id, customer_id, created_at',
+      wholesalers: 'id, shop_id, business_type, [shop_id+business_type], name, phone, agency_or_brand, is_active, created_at',
+      loan_accounts: 'id, shop_id, name, lender_name, is_active, created_at',
+      inventory_lots: 'id, shop_id, business_type, [shop_id+business_type], product_id, funding_source, loan_account_id, remaining_qty, created_at',
+      sale_item_lot_allocations: 'id, shop_id, business_type, [shop_id+business_type], sale_item_id, invoice_id, product_id, lot_id, loan_account_id, created_at',
+      advance_orders: 'id, shop_id, business_type, [shop_id+business_type], customer_id, delivery_date, status, created_at',
+      business_workspaces: 'business_type, updated_at',
+      production_batches: 'id, shop_id, business_type, [shop_id+business_type], product_id, batch_code, status, expires_at, produced_at',
+      purchase_invoices: 'id, shop_id, business_type, [shop_id+business_type], invoice_number, wholesaler_id, invoice_date, created_at',
+      wholesaler_khata_transactions: 'id, shop_id, business_type, [shop_id+business_type], wholesaler_id, entry_type, created_at',
+      security_audit_logs: 'id, shop_id, business_type, [shop_id+business_type], event_type, timestamp',
+    });
+
     // Multi-tenant Hook: Ensure all records are always tagged with shop_id and invite code
     const tenantTables = [
       this.products,
@@ -297,6 +326,8 @@ export class KiranaDatabase extends Dexie {
       this.khata_transactions,
       this.expenses_and_drawings,
       this.daily_galla_sessions,
+      this.inventory_lots,
+      this.sale_item_lot_allocations,
       this.sync_outbox,
       this.credit_notes,
       this.wholesalers,
@@ -735,7 +766,7 @@ export class KiranaDatabase extends Dexie {
       const first = await this.shop_profile.toCollection().first();
       profile = first || DEFAULT_SHOP_PROFILE;
     }
-    if (profile && (profile.shop_name === 'Shree Ganesh Kirana' || profile.shop_name === 'Shree Ganesh Kirana & General Store' || profile.shop_name.includes('Gruh Udyog'))) {
+    if (profile && profile.business_type !== 'HOMEMADE_FOOD' && (profile.shop_name === 'Shree Ganesh Kirana' || profile.shop_name === 'Shree Ganesh Kirana & General Store')) {
       profile = {
         ...profile,
         shop_name: 'Laxmi Vatsalya General Store',
@@ -877,6 +908,44 @@ export class KiranaDatabase extends Dexie {
   /**
    * Reconciles all local products and customer records to their deterministic ledger sums
    */
+  /**
+   * Targeted O(1) stock reconciliation for a single product (used on Realtime WebSocket events)
+   */
+  async reconcileProductStock(productId: string): Promise<void> {
+    if (!productId) return;
+    await this.transaction('rw', [this.products, this.inventory_logs], async () => {
+      const prod = await this.products.get(productId);
+      if (!prod) return;
+      const logs = await this.inventory_logs.where('product_id').equals(productId).toArray();
+      if (logs.length === 0) return;
+      const totalDelta = logs.reduce((acc, log) => acc + (Number(log.change_qty) || 0), 0);
+      const trueStock = Math.round(totalDelta * 1000) / 1000;
+      if (Math.abs(prod.current_stock - trueStock) > 0.0001) {
+        await this.products.update(productId, {
+          current_stock: trueStock,
+          updated_at: new Date().toISOString(),
+        });
+      }
+    });
+  }
+
+  /**
+   * Targeted O(1) balance reconciliation for a single customer (used on Realtime WebSocket events)
+   */
+  async reconcileCustomerBalance(customerId: string): Promise<void> {
+    if (!customerId || customerId === WALK_IN_CUSTOMER_ID) return;
+    await this.transaction('rw', [this.customers, this.khata_transactions], async () => {
+      const cust = await this.customers.get(customerId);
+      if (!cust) return;
+      const trueBalance = await this.recomputeCustomerUdhariFromTransactions(customerId);
+      if (Math.abs(cust.current_udhari_balance - trueBalance) > 0.001) {
+        await this.customers.update(customerId, {
+          current_udhari_balance: trueBalance,
+        });
+      }
+    });
+  }
+
   async reconcileAllStockAndBalances(): Promise<{ productsReconciled: number; customersReconciled: number }> {
     return await this.transaction('rw', [this.products, this.inventory_logs, this.customers, this.khata_transactions], async () => {
       let productsReconciled = 0;
@@ -1133,7 +1202,7 @@ export async function performCleanSlateV3IfNeeded(): Promise<void> {
     }
 
     await kiranaDb.clearAllRecordsToEmpty().catch(() => { });
-    await kiranaDb.initializeDatabase({ seedDemo: true }).catch(() => { });
+    await kiranaDb.initializeDatabase({ seedDemo: false }).catch(() => { });
 
     localStorage.setItem('clean_slate_kirana_pure_done', 'true');
     console.log('Clean Slate: Standalone Pure Kirana Retail Database initialized.');

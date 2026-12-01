@@ -353,6 +353,24 @@ export async function ensureCatalogSeparationAndSeed(options?: {
   };
 }
 
+/**
+ * Returns true when the active user is a Manager (Spectator / Supervisor) who has read-only access.
+ */
+export function isReadOnlySpectatorRole(): boolean {
+  if (typeof localStorage === 'undefined') return false;
+  if (localStorage.getItem('kirana_guest_mode') === 'true') return false;
+  return localStorage.getItem('kirana_active_user_role') === 'MANAGER';
+}
+
+/**
+ * Throws a descriptive error if a read-only Spectator (Manager) attempts a CRUD mutation.
+ */
+export function assertCanWrite(actionName = 'modify store data'): void {
+  if (isReadOnlySpectatorRole()) {
+    throw new Error(`Spectator Mode (Manager): Read-only access. Only the Store Owner can ${actionName}.`);
+  }
+}
+
 export const TenantManager = {
   getBaseKiranaShopId,
   getHomemadeShopId,

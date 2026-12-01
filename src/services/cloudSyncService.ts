@@ -14,6 +14,8 @@ import {
   SyncOutboxItem,
   Wholesaler,
   LoanAccount,
+  InventoryLot,
+  SaleItemLotAllocation,
   BusinessType,
 } from '../types';
 import { isHomemadeFoodCategoryOrName, HomemadeFoodService, repairMixedBusinessProducts } from './homemadeFoodService';
@@ -40,7 +42,12 @@ function getLocalDeletedProductTombstones(): Set<string> {
 
 function isLegacyDuplicateId(id?: string | null): boolean {
   if (!id) return false;
-  return id.startsWith('prod-105-') || id.startsWith('prod-csv-');
+  return (
+    id.startsWith('prod-105-') ||
+    id.startsWith('prod-csv-') ||
+    id.startsWith('prod-170-') ||
+    /^prod-0(0[1-9]|1[0-9]|2[0-5])$/.test(id)
+  );
 }
 
 export interface CloudSyncStatus {
@@ -48,6 +55,9 @@ export interface CloudSyncStatus {
   lastSyncedAt: string | null;
   status: 'idle' | 'syncing' | 'synced' | 'error' | 'offline';
   message: string;
+  syncMode?: 'MANUAL' | 'AUTO';
+  pendingCount?: number;
+  activeAction?: 'NONE' | 'PUSH' | 'PULL';
 }
 
 type SyncStatusListener = (status: CloudSyncStatus) => void;
@@ -145,6 +155,8 @@ export const SUPABASE_CLOUD_TABLES = new Set([
   'sale_items',
   'khata_transactions',
   'inventory_logs',
+  'inventory_lots',
+  'sale_item_lot_allocations',
   'daily_galla_sessions',
   'expenses_and_drawings',
 ]);
@@ -160,8 +172,10 @@ export const TABLE_SYNC_PRIORITY: Record<string, number> = {
   sale_items: 8,
   khata_transactions: 9,
   inventory_logs: 10,
-  daily_galla_sessions: 11,
-  expenses_and_drawings: 12,
+  inventory_lots: 11,
+  sale_item_lot_allocations: 12,
+  daily_galla_sessions: 13,
+  expenses_and_drawings: 14,
 };
 
 export function sanitizeStoreUserForSupabase(
@@ -390,6 +404,60 @@ export function sanitizeExpenseForSupabase(
   return sanitized;
 }
 
+export function sanitizeInventoryLotForSupabase(
+  lot: Partial<InventoryLot> | Record<string, unknown>,
+  shopId?: string,
+  userId?: string | null
+): Record<string, unknown> {
+  const raw = lot as any;
+  const now = new Date().toISOString();
+  const sanitized: Record<string, unknown> = {
+    id: raw.id,
+    shop_id: shopId || raw.shop_id || 'current_shop',
+    product_id: raw.product_id,
+    funding_source: raw.funding_source || (raw.loan_account_id ? 'LOAN' : 'OWN_CAPITAL'),
+    loan_account_id: raw.loan_account_id || null,
+    initial_qty: Number(raw.initial_qty ?? 0),
+    remaining_qty: Number(raw.remaining_qty ?? 0),
+    unit_cost: Number(raw.unit_cost ?? 0),
+    supplier_name: raw.supplier_name || null,
+    reference_log_id: raw.reference_log_id || null,
+    created_at: raw.created_at || now,
+    updated_at: raw.updated_at || now,
+  };
+  if (userId) sanitized.user_id = userId;
+  else if (raw.user_id) sanitized.user_id = raw.user_id;
+  return sanitized;
+}
+
+export function sanitizeSaleItemLotAllocationForSupabase(
+  alloc: Partial<SaleItemLotAllocation> | Record<string, unknown>,
+  shopId?: string,
+  userId?: string | null
+): Record<string, unknown> {
+  const raw = alloc as any;
+  const now = new Date().toISOString();
+  const sanitized: Record<string, unknown> = {
+    id: raw.id,
+    shop_id: shopId || raw.shop_id || 'current_shop',
+    sale_item_id: raw.sale_item_id,
+    invoice_id: raw.invoice_id,
+    product_id: raw.product_id,
+    lot_id: raw.lot_id,
+    funding_source: raw.funding_source || (raw.loan_account_id ? 'LOAN' : 'OWN_CAPITAL'),
+    loan_account_id: raw.loan_account_id || null,
+    qty_allocated: Number(raw.qty_allocated ?? 0),
+    unit_cost: Number(raw.unit_cost ?? 0),
+    unit_selling_price: Number(raw.unit_selling_price ?? 0),
+    revenue_amount: Number(raw.revenue_amount ?? 0),
+    cogs_amount: Number(raw.cogs_amount ?? 0),
+    created_at: raw.created_at || now,
+  };
+  if (userId) sanitized.user_id = userId;
+  else if (raw.user_id) sanitized.user_id = raw.user_id;
+  return sanitized;
+}
+
 export function sanitizeTablePayloadForSupabase(
   tableName: string,
   payload: Record<string, unknown>,
@@ -417,6 +485,10 @@ export function sanitizeTablePayloadForSupabase(
       return sanitizeKhataTransactionForSupabase(payload, shopId, userId);
     case 'inventory_logs':
       return sanitizeInventoryLogForSupabase(payload, shopId, userId);
+    case 'inventory_lots':
+      return sanitizeInventoryLotForSupabase(payload, shopId, userId);
+    case 'sale_item_lot_allocations':
+      return sanitizeSaleItemLotAllocationForSupabase(payload, shopId, userId);
     case 'daily_galla_sessions':
       return sanitizeGallaSessionForSupabase(payload, shopId, userId);
     case 'expenses_and_drawings':
@@ -457,40 +529,129 @@ export function sanitizeShopProfileForSupabase(
 }
 
 class CloudSyncService {
+  private activeAction: 'NONE' | 'PUSH' | 'PULL' = 'NONE';
   private status: CloudSyncStatus = {
     isSyncing: false,
     lastSyncedAt: typeof localStorage !== 'undefined' ? localStorage.getItem('kirana_last_cloud_sync') : null,
-    status: 'idle',
-    message: 'Ready to sync',
+    status: 'synced',
+    message: '🟢 Manual Sync Only • 100% Local Speed',
+    syncMode: 'MANUAL',
+    activeAction: 'NONE',
   };
 
   private listeners: Set<SyncStatusListener> = new Set();
   private realtimeChannel: any = null;
   private heartbeatTimer: any = null;
+  private isRealtimeConnected = false;
+  private lastPullCompletedAtMs = 0;
 
   constructor() {
+    this.unsubscribeRealtime();
     this.initOnlineListener();
+  }
+
+  /**
+   * Returns current sync mode: 'MANUAL' (default, 100% offline-first, 0 egress) or 'AUTO'
+   */
+  public getSyncMode(): 'MANUAL' | 'AUTO' {
+    if (typeof localStorage !== 'undefined') {
+      const mode = localStorage.getItem('kirana_sync_mode');
+      if (mode !== 'MANUAL') {
+        localStorage.setItem('kirana_sync_mode', 'MANUAL');
+      }
+    }
+    return 'MANUAL';
+  }
+
+  /**
+   * Switches between MANUAL (offline-first, zero egress, manual push/pull) and AUTO (realtime websockets + interval)
+   */
+  public setSyncMode(mode: 'MANUAL' | 'AUTO'): void {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem('kirana_sync_mode', mode);
+    }
+    if (mode === 'MANUAL') {
+      this.unsubscribeRealtime();
+      this.setStatus({
+        syncMode: 'MANUAL',
+        status: 'synced',
+        message: '🟢 Manual Sync Only • 100% Local Speed',
+      });
+    } else {
+      this.setStatus({
+        syncMode: 'AUTO',
+        status: 'syncing',
+        message: 'Connecting Realtime Auto-Sync...',
+      });
+      const shopId =
+        typeof localStorage !== 'undefined'
+          ? localStorage.getItem('kirana_active_shop_id') || 'current_shop'
+          : 'current_shop';
+      this.subscribeToRealtimeStoreSync(shopId);
+    }
+  }
+
+  /**
+   * Returns true only if the active user is the Store Owner (or offline guest).
+   * Manager (Spectator) and other non-owner roles cannot push writes to Supabase.
+   */
+  public isOwnerActive(): boolean {
+    if (typeof localStorage === 'undefined') return true;
+    if (localStorage.getItem('kirana_guest_mode') === 'true') return true;
+    const role = localStorage.getItem('kirana_active_user_role');
+    return !role || role === 'OWNER';
+  }
+
+  /**
+   * 12-Hour Safety Auto-Push:
+   * If the Store Owner forgot to manually click Push, automatically pushes all local data
+   * to Supabase after 12 hours whenever the device has an online connection.
+   * Performs zero network calls before the 12-hour mark.
+   */
+  public async checkAndRun12HourAutoPush(): Promise<void> {
+    if (!supabase || this.isTestEnv) return;
+    if (typeof navigator === 'undefined' || !navigator.onLine) return;
+    if (this.activeAction !== 'NONE' || this.status.isSyncing) return;
+    if (!this.isOwnerActive()) return;
+
+    const TWELVE_HOURS_MS = 12 * 60 * 60 * 1000;
+    const lastSyncIso =
+      typeof localStorage !== 'undefined' ? localStorage.getItem('kirana_last_cloud_sync') : null;
+
+    if (!lastSyncIso) {
+      // Start the 12-hour countdown from now if no previous sync timestamp exists
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem('kirana_last_cloud_sync', new Date().toISOString());
+      }
+      return;
+    }
+
+    const lastSyncMs = new Date(lastSyncIso).getTime();
+    if (Number.isNaN(lastSyncMs) || Date.now() - lastSyncMs >= TWELVE_HOURS_MS) {
+      await this.syncAllToCloud().catch(() => {});
+    }
   }
 
   private initOnlineListener() {
     if (typeof window !== 'undefined') {
       window.addEventListener('online', () => {
-        this.setStatus({ status: 'syncing', message: 'Network restored. Synchronizing...' });
-        this.syncBidirectionalNow();
+        this.setStatus({
+          status: 'synced',
+          message: '🟢 Manual Sync Only • 100% Local Speed',
+        });
+        this.checkAndRun12HourAutoPush().catch(() => {});
       });
 
       document.addEventListener('visibilitychange', () => {
-        if (document.visibilityState === 'visible' && navigator.onLine) {
-          this.syncBidirectionalNow();
+        if (document.visibilityState === 'visible' && navigator.onLine && !this.isTestEnv) {
+          this.checkAndRun12HourAutoPush().catch(() => {});
         }
       });
 
-      // Periodic background heartbeat every 10 seconds when online
+      // Lightweight local-only timer (every 5 mins): 0 KB network egress unless 12 hours have elapsed since last push
       this.heartbeatTimer = setInterval(() => {
-        if (typeof navigator !== 'undefined' && navigator.onLine && !this.isTestEnv && !this.status.isSyncing) {
-          this.syncBidirectionalNow().catch(() => { });
-        }
-      }, 10000);
+        this.checkAndRun12HourAutoPush().catch(() => {});
+      }, 5 * 60 * 1000);
 
       // Request persistent storage durability
       requestStoragePersistence().then((res) => {
@@ -510,8 +671,18 @@ class CloudSyncService {
   }
 
   private setStatus(updates: Partial<CloudSyncStatus>) {
-    this.status = { ...this.status, ...updates };
-    if (updates.lastSyncedAt) {
+    const currentMode = this.getSyncMode();
+    let msg = updates.message ?? this.status.message;
+    if (currentMode === 'MANUAL' && (msg.includes('Live Multi-Device Sync') || msg.includes('Live Sync') || msg.includes('Realtime') || msg.includes('Connected'))) {
+      msg = '🟢 Manual Sync Only • 100% Local Speed';
+    }
+    this.status = {
+      ...this.status,
+      ...updates,
+      syncMode: currentMode,
+      message: msg,
+    };
+    if (updates.lastSyncedAt && typeof localStorage !== 'undefined') {
       localStorage.setItem('kirana_last_cloud_sync', updates.lastSyncedAt);
     }
     this.listeners.forEach((listener) => {
@@ -524,7 +695,42 @@ class CloudSyncService {
   }
 
   public getStatus(): CloudSyncStatus {
-    return { ...this.status };
+    const mode = this.getSyncMode();
+    const cleanMsg =
+      mode === 'MANUAL'
+        ? (!this.status.message ||
+           this.status.message.includes('Live') ||
+           this.status.message.includes('Realtime') ||
+           this.status.message.includes('Connected')
+            ? '🟢 Manual Sync Only • 100% Local Speed'
+            : this.status.message)
+        : this.status.message;
+    return {
+      ...this.status,
+      syncMode: mode,
+      message: cleanMsg,
+      activeAction: this.activeAction,
+    };
+  }
+
+  /**
+   * Returns current active single operation: 'NONE' | 'PUSH' | 'PULL'
+   */
+  public getActiveAction(): 'NONE' | 'PUSH' | 'PULL' {
+    return this.activeAction;
+  }
+
+  /**
+   * Resets syncing state back to idle local operation immediately
+   */
+  public resetSyncingState(): void {
+    this.activeAction = 'NONE';
+    this.setStatus({
+      isSyncing: false,
+      activeAction: 'NONE',
+      status: 'synced',
+      message: '🟢 Manual Sync Only • 100% Local Speed',
+    });
   }
 
   private get isTestEnv(): boolean {
@@ -587,7 +793,7 @@ class CloudSyncService {
       this.realtimeChannel = null;
     }
 
-    if (!supabase || this.isTestEnv) {
+    if (!supabase || this.isTestEnv || this.getSyncMode() !== 'AUTO') {
       return () => { };
     }
 
@@ -608,9 +814,16 @@ class CloudSyncService {
         )
         .subscribe((status: string) => {
           if (status === 'SUBSCRIBED') {
+            this.isRealtimeConnected = true;
             this.setStatus({
               status: 'synced',
               message: '🟢 Live Multi-Device Sync • Connected',
+            });
+          } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+            this.isRealtimeConnected = false;
+            this.setStatus({
+              status: 'offline',
+              message: '🟡 Live WebSocket reconnecting • REST Delta Sync active',
             });
           }
         });
@@ -623,12 +836,14 @@ class CloudSyncService {
 
   /**
    * Starts parallel multi-device live sync:
-   * 1. Supabase Realtime WebSockets across 10 tables
-   * 2. Cross-tab BroadcastChannel('smart_kirana_local_tabs') for 0ms same-device sync
-   * 3. 12-second heartbeat delta pull fallback
+   * 1. Supabase Realtime WebSockets (only if AUTO mode is enabled)
+   * 2. Cross-tab BroadcastChannel('smart_kirana_local_tabs') for 0ms same-device sync (always local)
    */
   startParallelLiveSync(shopId?: string): () => void {
-    const unsubRealtime = this.subscribeToRealtimeStoreSync(shopId);
+    const unsubRealtime =
+      this.getSyncMode() === 'AUTO'
+        ? this.subscribeToRealtimeStoreSync(shopId)
+        : () => {};
 
     let tabChannel: BroadcastChannel | null = null;
     if (typeof BroadcastChannel !== 'undefined') {
@@ -666,9 +881,13 @@ class CloudSyncService {
    * Removes active real-time channel
    */
   unsubscribeRealtime(): void {
-    if (this.realtimeChannel && supabase) {
+    this.isRealtimeConnected = false;
+    if (supabase) {
       try {
-        supabase.removeChannel(this.realtimeChannel);
+        if (this.realtimeChannel) {
+          supabase.removeChannel(this.realtimeChannel);
+        }
+        supabase.removeAllChannels();
       } catch {
         // Ignore
       }
@@ -680,7 +899,7 @@ class CloudSyncService {
    * Processes an incoming real-time change event from Supabase WebSocket
    */
   async handleRealtimePayload(payload: any, activeShopId?: string): Promise<void> {
-    if (!payload || !payload.table) return;
+    if (this.getSyncMode() === 'MANUAL' || !payload || !payload.table) return;
     const table = payload.table;
     const eventType = payload.eventType || payload.type;
     const newRecord = payload.new;
@@ -728,6 +947,32 @@ class CloudSyncService {
             if (!newRecord.unit_type && newRecord.unit) {
               newRecord.unit_type = newRecord.unit;
             }
+            newRecord.loan_account_id = newRecord.loan_account_id || null;
+            newRecord.is_loan_funded = Boolean(newRecord.is_loan_funded ?? newRecord.loan_account_id);
+          } else if (table === 'loan_accounts') {
+            newRecord.principal_amount = Number(newRecord.principal_amount ?? 0);
+            newRecord.interest_rate_pct = Number(newRecord.interest_rate_pct ?? 0);
+            newRecord.emi_or_daily_target = Number(newRecord.emi_or_daily_target ?? 0);
+            newRecord.amount_repaid = Number(newRecord.amount_repaid ?? 0);
+            newRecord.is_active = newRecord.status !== 'CLOSED' && newRecord.status !== 'DEFAULTED';
+            newRecord.business_type = newRecord.business_type || 'KIRANA_RETAIL';
+          } else if (table === 'sale_items' || table === 'inventory_logs') {
+            newRecord.loan_account_id = newRecord.loan_account_id || null;
+            newRecord.is_loan_funded = Boolean(newRecord.is_loan_funded ?? newRecord.loan_account_id);
+          } else if (table === 'inventory_lots') {
+            newRecord.initial_qty = Number(newRecord.initial_qty ?? 0);
+            newRecord.remaining_qty = Number(newRecord.remaining_qty ?? 0);
+            newRecord.unit_cost = Number(newRecord.unit_cost ?? 0);
+            newRecord.loan_account_id = newRecord.loan_account_id || null;
+            newRecord.funding_source = newRecord.funding_source || (newRecord.loan_account_id ? 'LOAN' : 'OWN_CAPITAL');
+          } else if (table === 'sale_item_lot_allocations') {
+            newRecord.qty_allocated = Number(newRecord.qty_allocated ?? 0);
+            newRecord.unit_cost = Number(newRecord.unit_cost ?? 0);
+            newRecord.unit_selling_price = Number(newRecord.unit_selling_price ?? 0);
+            newRecord.revenue_amount = Number(newRecord.revenue_amount ?? 0);
+            newRecord.cogs_amount = Number(newRecord.cogs_amount ?? 0);
+            newRecord.loan_account_id = newRecord.loan_account_id || null;
+            newRecord.funding_source = newRecord.funding_source || (newRecord.loan_account_id ? 'LOAN' : 'OWN_CAPITAL');
           } else if (table === 'khata_transactions') {
             newRecord.running_balance_after = Number(newRecord.running_balance_after ?? newRecord.balance_after) || 0;
           }
@@ -746,9 +991,17 @@ class CloudSyncService {
         }
       }
 
-      // Reconcile stock and ledger balances on inventory logs and khata transactions
-      if (table === 'inventory_logs' || table === 'khata_transactions') {
-        await targetDb.reconcileAllStockAndBalances().catch(() => { });
+      // Targeted O(1) reconciliation for the affected product or customer instead of full-DB scan
+      if (table === 'inventory_logs') {
+        const affectedProductId = newRecord?.product_id || oldRecord?.product_id;
+        if (affectedProductId) {
+          await targetDb.reconcileProductStock(affectedProductId).catch(() => { });
+        }
+      } else if (table === 'khata_transactions') {
+        const affectedCustomerId = newRecord?.customer_id || oldRecord?.customer_id;
+        if (affectedCustomerId) {
+          await targetDb.reconcileCustomerBalance(affectedCustomerId).catch(() => { });
+        }
       }
 
       const now = new Date().toISOString();
@@ -756,7 +1009,10 @@ class CloudSyncService {
         isSyncing: false,
         lastSyncedAt: now,
         status: 'synced',
-        message: '🟢 Live Multi-Device Sync • Up to date',
+        message:
+          this.getSyncMode() === 'AUTO'
+            ? '🟢 Live Multi-Device Sync • Up to date'
+            : '🟢 Manual Sync Only • Up to date',
       });
 
       if (typeof window !== 'undefined') {
@@ -787,14 +1043,21 @@ class CloudSyncService {
   }
 
   /**
-   * Bidirectional Sync: Flushes pending local mutations first, then pulls newer cloud updates
+   * Bidirectional Sync: Flushes pending local mutations first, then pulls newer cloud updates.
+   * In MANUAL mode (default), background auto-calls are skipped.
    */
-  async syncBidirectionalNow(): Promise<{
+  async syncBidirectionalNow(options?: { deltaOnly?: boolean; fullPull?: boolean; force?: boolean }): Promise<{
     success: boolean;
     pushedCount: number;
     pulledCount: number;
     errors: string[];
   }> {
+    // In MANUAL mode, bidirectional sync (running both push and pull at once) is strictly prohibited.
+    // At any time, only ONE request can be processed: either Push OR Pull according to user request, never both.
+    if (this.getSyncMode() === 'MANUAL') {
+      return { success: true, pushedCount: 0, pulledCount: 0, errors: [] };
+    }
+
     if (!supabase || this.isTestEnv) {
       const queued = await this.getQueuedCount();
       return { success: true, pushedCount: 0, pulledCount: 0, errors: [] };
@@ -809,8 +1072,11 @@ class CloudSyncService {
     try {
       // 1. Push pending local offline mutations
       const outboxRes = await this.flushOutbox();
-      // 2. Pull newer remote records
-      const pullRes = await this.pullAllFromCloud();
+      // 2. Pull newer remote records (delta-only by default when timestamp exists)
+      const pullRes = await this.pullAllFromCloud({
+        deltaOnly: options?.deltaOnly ?? true,
+        fullPull: options?.fullPull ?? false,
+      });
       // 3. Deterministically enforce business separation firewall on all local products
       await repairMixedBusinessProducts();
 
@@ -829,7 +1095,10 @@ class CloudSyncService {
           isSyncing: false,
           lastSyncedAt: now,
           status: 'synced',
-          message: '🟢 Live Multi-Device Sync • Up to date',
+          message:
+            this.getSyncMode() === 'AUTO'
+              ? '🟢 Live Multi-Device Sync • Up to date'
+              : '🟢 Manual Sync Only • Up to date',
         });
       }
 
@@ -1024,7 +1293,7 @@ class CloudSyncService {
    * Syncs a single product to Supabase cloud
    */
   async syncProduct(product: Product): Promise<void> {
-    if (!supabase || this.isTestEnv) return;
+    if (!supabase || this.isTestEnv || this.getSyncMode() === 'MANUAL') return;
     try {
       const isHmf = product.business_type === 'HOMEMADE_FOOD' || isHomemadeShopId(product.shop_id);
       const baseShopId = getBaseKiranaShopId(product.shop_id);
@@ -1070,7 +1339,7 @@ class CloudSyncService {
    * Syncs a single wholesaler to Supabase cloud
    */
   async syncWholesaler(wholesaler: Wholesaler): Promise<void> {
-    if (!supabase || this.isTestEnv) return;
+    if (!supabase || this.isTestEnv || this.getSyncMode() === 'MANUAL') return;
     try {
       const userId = await this.getUserId();
       const shopId = wholesaler.shop_id || 'current_shop';
@@ -1090,7 +1359,7 @@ class CloudSyncService {
    * Syncs a single Loan Account to Supabase cloud
    */
   async syncLoanAccount(loanAccount: LoanAccount): Promise<void> {
-    if (!supabase || this.isTestEnv) return;
+    if (!supabase || this.isTestEnv || this.getSyncMode() === 'MANUAL') return;
     try {
       const userId = await this.getUserId();
       const shopId = loanAccount.shop_id || 'current_shop';
@@ -1109,7 +1378,7 @@ class CloudSyncService {
    * Deletes a single wholesaler from Supabase cloud
    */
   async deleteWholesaler(wholesalerId: string): Promise<void> {
-    if (!supabase || this.isTestEnv) return;
+    if (!supabase || this.isTestEnv || this.getSyncMode() === 'MANUAL') return;
     try {
       const { error } = await supabase.from('wholesalers').delete().eq('id', wholesalerId);
       if (error) {
@@ -1131,7 +1400,7 @@ class CloudSyncService {
    * Bulk deletes products from Supabase cloud in safe batches of 100
    */
   async deleteProductsBulk(productIds: string[]): Promise<void> {
-    if (!supabase || this.isTestEnv || !productIds || productIds.length === 0) return;
+    if (!supabase || this.isTestEnv || !productIds || productIds.length === 0 || this.getSyncMode() === 'MANUAL') return;
     try {
       for (let i = 0; i < productIds.length; i += 100) {
         const chunk = productIds.slice(i, i + 100);
@@ -1149,7 +1418,7 @@ class CloudSyncService {
    * Syncs a single customer to Supabase cloud
    */
   async syncCustomer(customer: Customer): Promise<void> {
-    if (!supabase || this.isTestEnv) return;
+    if (!supabase || this.isTestEnv || this.getSyncMode() === 'MANUAL') return;
     try {
       const userId = await this.getUserId();
       const shopId = customer.shop_id || 'current_shop';
@@ -1169,7 +1438,7 @@ class CloudSyncService {
    * Deletes a customer from Supabase cloud
    */
   async deleteCustomer(customerId: string): Promise<void> {
-    if (!supabase || this.isTestEnv) return;
+    if (!supabase || this.isTestEnv || this.getSyncMode() === 'MANUAL') return;
     try {
       const { error } = await supabase.from('customers').delete().eq('id', customerId);
       if (error) {
@@ -1184,7 +1453,7 @@ class CloudSyncService {
    * Syncs a single inventory log to Supabase cloud
    */
   async syncInventoryLog(log: InventoryLog): Promise<void> {
-    if (!supabase || this.isTestEnv) return;
+    if (!supabase || this.isTestEnv || this.getSyncMode() === 'MANUAL') return;
     try {
       const userId = await this.getUserId();
       const shopId = log.shop_id || 'current_shop';
@@ -1202,7 +1471,7 @@ class CloudSyncService {
    * Syncs completed sales invoice and associated items to Supabase cloud
    */
   async syncInvoice(invoice: SalesInvoice, items: SaleItem[]): Promise<void> {
-    if (!supabase || this.isTestEnv) return;
+    if (!supabase || this.isTestEnv || this.getSyncMode() === 'MANUAL') return;
     try {
       const userId = await this.getUserId();
       const shopId = invoice.shop_id || 'current_shop';
@@ -1236,7 +1505,7 @@ class CloudSyncService {
    * Syncs khata transaction to Supabase cloud
    */
   async syncKhataTransaction(tx: KhataTransaction): Promise<void> {
-    if (!supabase || this.isTestEnv) return;
+    if (!supabase || this.isTestEnv || this.getSyncMode() === 'MANUAL') return;
     try {
       const userId = await this.getUserId();
       const shopId = tx.shop_id || 'current_shop';
@@ -1256,7 +1525,7 @@ class CloudSyncService {
    * Syncs daily galla session
    */
   async syncGallaSession(session: DailyGallaSession): Promise<void> {
-    if (!supabase || this.isTestEnv) return;
+    if (!supabase || this.isTestEnv || this.getSyncMode() === 'MANUAL') return;
     try {
       const userId = await this.getUserId();
       const shopId = session.shop_id || 'current_shop';
@@ -1275,7 +1544,7 @@ class CloudSyncService {
    * Syncs expense record
    */
   async syncExpense(expense: ExpenseAndDrawing): Promise<void> {
-    if (!supabase || this.isTestEnv) return;
+    if (!supabase || this.isTestEnv || this.getSyncMode() === 'MANUAL') return;
     try {
       const userId = await this.getUserId();
       const shopId = expense.shop_id || 'current_shop';
@@ -1294,7 +1563,7 @@ class CloudSyncService {
    * Syncs shop profile
    */
   async syncShopProfile(profile: ShopProfile): Promise<void> {
-    if (!supabase || this.isTestEnv) return;
+    if (!supabase || this.isTestEnv || this.getSyncMode() === 'MANUAL') return;
     try {
       const userId = await this.getUserId();
       const payload = sanitizeShopProfileForSupabase(profile, profile.shop_id || profile.id || 'current_shop', userId);
@@ -1312,7 +1581,7 @@ class CloudSyncService {
    * Syncs store user
    */
   async syncStoreUser(storeUser: StoreUser): Promise<void> {
-    if (!supabase || this.isTestEnv) return;
+    if (!supabase || this.isTestEnv || this.getSyncMode() === 'MANUAL') return;
     try {
       const userId = await this.getUserId();
       const payload = sanitizeStoreUserForSupabase(storeUser, storeUser.shop_id || 'current_shop', userId);
@@ -1330,7 +1599,7 @@ class CloudSyncService {
    * Deletes loan account from Supabase
    */
   async deleteLoanAccount(loanId: string): Promise<void> {
-    if (!supabase || this.isTestEnv) return;
+    if (!supabase || this.isTestEnv || this.getSyncMode() === 'MANUAL') return;
     try {
       const { error } = await supabase.from('loan_accounts').delete().eq('id', loanId);
       if (error) {
@@ -1345,18 +1614,42 @@ class CloudSyncService {
    * Full bidirectional push: Pushes all local Dexie tables to Supabase cloud
    */
   async syncAllToCloud(): Promise<{ success: boolean; pushedCount: number; errors: string[] }> {
+    if (!this.isOwnerActive()) {
+      return {
+        success: false,
+        pushedCount: 0,
+        errors: ['Spectator Mode: Only Store Owner can push data to Supabase Cloud.'],
+      };
+    }
+
+    if (this.activeAction !== 'NONE') {
+      console.warn(`[Sync Mutex] Cannot start PUSH: '${this.activeAction}' is currently active.`);
+      return { success: false, pushedCount: 0, errors: [`Operation rejected: Another sync (${this.activeAction}) is already in progress.`] };
+    }
+
     if (!supabase || this.isTestEnv) {
       return { success: true, pushedCount: 0, errors: [] };
     }
 
-    this.setStatus({ isSyncing: true, status: 'syncing', message: 'Syncing all records to Supabase...' });
+    this.activeAction = 'PUSH';
+    this.setStatus({
+      isSyncing: true,
+      status: 'syncing',
+      activeAction: 'PUSH',
+      message: '📤 PUSH IN PROGRESS: Uploading local tables to Supabase Cloud...',
+    });
 
     const errors: string[] = [];
     let pushedCount = 0;
+    const watchdog = setTimeout(() => {
+      if (this.status.isSyncing || this.activeAction !== 'NONE') {
+        this.resetSyncingState();
+      }
+    }, 15000);
 
     try {
       // 0. Flush any pending outbox items (including DELETE operations) first
-      await this.flushOutbox().catch(() => {});
+      await this.flushOutbox(true).catch(() => {});
 
       const userId = await this.getUserId();
       const shopId = await this.getActiveShopId();
@@ -1621,6 +1914,36 @@ class CloudSyncService {
         errors.push(`Expenses: ${e instanceof Error ? e.message : String(e)}`);
       }
 
+      // 12. Sync Inventory Lots (FIFO Stock Tranches)
+      try {
+        const lots = await db.inventory_lots.toArray();
+        if (lots.length > 0) {
+          const rows = lots.map((l) => sanitizeInventoryLotForSupabase(l, l.shop_id || primaryShopId, userId));
+          for (let i = 0; i < rows.length; i += 50) {
+            const chunk = rows.slice(i, i + 50);
+            const { error } = await supabase.from('inventory_lots').upsert(chunk, { onConflict: 'id' });
+            if (!error) pushedCount += chunk.length;
+          }
+        }
+      } catch (e: unknown) {
+        console.warn('Sync inventory_lots skipped:', e);
+      }
+
+      // 13. Sync Sale Item Lot Allocations
+      try {
+        const allocs = await db.sale_item_lot_allocations.toArray();
+        if (allocs.length > 0) {
+          const rows = allocs.map((a) => sanitizeSaleItemLotAllocationForSupabase(a, a.shop_id || primaryShopId, userId));
+          for (let i = 0; i < rows.length; i += 50) {
+            const chunk = rows.slice(i, i + 50);
+            const { error } = await supabase.from('sale_item_lot_allocations').upsert(chunk, { onConflict: 'id' });
+            if (!error) pushedCount += chunk.length;
+          }
+        }
+      } catch (e: unknown) {
+        console.warn('Sync sale_item_lot_allocations skipped:', e);
+      }
+
       const now = new Date().toISOString();
       const hasErrors = errors.length > 0;
       this.setStatus({
@@ -1641,21 +1964,41 @@ class CloudSyncService {
         message: `Sync failed: ${msg}`,
       });
       return { success: false, pushedCount, errors: [msg] };
+    } finally {
+      clearTimeout(watchdog);
+      this.activeAction = 'NONE';
+      this.setStatus({ isSyncing: false, activeAction: 'NONE' });
     }
   }
 
   /**
    * Pull all records from Supabase into local Dexie database strictly scoped by shop_id
    */
-  async pullAllFromCloud(): Promise<{ success: boolean; pulledCount: number; errors: string[] }> {
+  async pullAllFromCloud(options?: { deltaOnly?: boolean; fullPull?: boolean }): Promise<{ success: boolean; pulledCount: number; errors: string[] }> {
+    if (this.activeAction !== 'NONE') {
+      console.warn(`[Sync Mutex] Cannot start PULL: '${this.activeAction}' is currently active.`);
+      return { success: false, pulledCount: 0, errors: [`Operation rejected: Another sync (${this.activeAction}) is already in progress.`] };
+    }
+
     if (!supabase || this.isTestEnv) {
       return { success: true, pulledCount: 0, errors: [] };
     }
 
-    this.setStatus({ isSyncing: true, status: 'syncing', message: 'Pulling cloud data from Supabase...' });
+    this.activeAction = 'PULL';
+    this.setStatus({
+      isSyncing: true,
+      status: 'syncing',
+      activeAction: 'PULL',
+      message: '📥 PULL IN PROGRESS: Downloading cloud records into device...',
+    });
 
     let pulledCount = 0;
     const errors: string[] = [];
+    const watchdog = setTimeout(() => {
+      if (this.status.isSyncing || this.activeAction !== 'NONE') {
+        this.resetSyncingState();
+      }
+    }, 15000);
 
     try {
       const shopId = await this.getActiveShopId();
@@ -1663,10 +2006,44 @@ class CloudSyncService {
       const hmfShopId = getHomemadeShopId(primaryShopId);
       const shopIdsToPull = Array.from(new Set([shopId, primaryShopId, hmfShopId, 'current_shop'].filter(Boolean)));
 
+      const deltaStorageKey = `kirana_last_delta_sync_${primaryShopId}`;
+      const lastDeltaSyncIso =
+        typeof localStorage !== 'undefined' ? localStorage.getItem(deltaStorageKey) : null;
+      const useDelta = Boolean(options?.deltaOnly && !options?.fullPull && lastDeltaSyncIso);
+
       const localProfile = await db.getShopProfile();
       const localResetEpoch = localProfile.reset_epoch || 1;
 
-      // 1. Pull Shop Profiles
+      // Conflict Prevention: Load all pending outbox items across both DBs so local unpushed changes are never overwritten
+      const [kiranaPending, hmfPending] = await Promise.all([
+        kiranaDb.sync_outbox.where('status').equals('PENDING').toArray().catch(() => []),
+        homemadeDb.sync_outbox.where('status').equals('PENDING').toArray().catch(() => []),
+      ]);
+      const pendingOutboxItems = [...kiranaPending, ...hmfPending];
+      const pendingProductIds = new Set(
+        pendingOutboxItems.filter((i) => i.table_name === 'products' && i.payload?.id).map((i) => String(i.payload.id))
+      );
+      const pendingCustomerIds = new Set(
+        pendingOutboxItems.filter((i) => i.table_name === 'customers' && i.payload?.id).map((i) => String(i.payload.id))
+      );
+      const pendingLoanIds = new Set(
+        pendingOutboxItems.filter((i) => i.table_name === 'loan_accounts' && i.payload?.id).map((i) => String(i.payload.id))
+      );
+      const pendingWholesalerIds = new Set(
+        pendingOutboxItems.filter((i) => i.table_name === 'wholesalers' && i.payload?.id).map((i) => String(i.payload.id))
+      );
+      const pendingGallaDates = new Set(
+        pendingOutboxItems
+          .filter((i) => i.table_name === 'daily_galla_sessions')
+          .map((i) => String(i.payload?.session_date || i.payload?.id))
+      );
+      const pendingInvoiceIds = new Set(
+        pendingOutboxItems.filter((i) => i.table_name === 'sales_invoices' && i.payload?.id).map((i) => String(i.payload.id))
+      );
+      const todayDate = new Date().toISOString().slice(0, 10);
+
+      // 1. Pull Shop Profiles (skip during background delta sync; WebSocket handles live changes)
+      if (!useDelta) {
       try {
         const { data: profiles, error } = await supabase
           .from('shop_profile')
@@ -1677,11 +2054,7 @@ class CloudSyncService {
         if (profiles && profiles.length > 0) {
           for (const profile of profiles) {
             if (profile.id === shopId && profile.reset_epoch && profile.reset_epoch > localResetEpoch) {
-              const localProds = await db.products.toArray();
               await db.updateShopProfile({ reset_epoch: profile.reset_epoch });
-              if (localProds.length > 0) {
-                this.syncAllToCloud().catch(() => { });
-              }
             }
 
             const isHmfProfile = isHomemadeShopId(profile.id) || profile.business_type === 'HOMEMADE_FOOD';
@@ -1706,31 +2079,24 @@ class CloudSyncService {
       } catch (e) {
         console.warn('Pull shop_profile failed:', e);
       }
+      }
 
       // 2. Pull Products strictly scoped by shop_id and reconcile deletions / duplicates
       try {
-        const { data: prods, error } = await supabase
+        let prodQuery = supabase
           .from('products')
           .select('*')
           .in('shop_id', shopIdsToPull);
+        if (useDelta && lastDeltaSyncIso) {
+          prodQuery = prodQuery.gte('updated_at', lastDeltaSyncIso);
+        }
+        const { data: prods, error } = await prodQuery;
 
         if (error) throw new Error(error.message);
         if (prods) {
           const tombstones = getLocalDeletedProductTombstones();
           const seenRemoteNames = new Set<string>();
           const remoteIdsToPurge: string[] = [];
-
-          // Collect any product IDs that currently have pending local outbox edits
-          const pendingOutboxItems = await kiranaDb.sync_outbox
-            .where('status')
-            .equals('PENDING')
-            .toArray()
-            .catch(() => []);
-          const pendingProductIds = new Set(
-            pendingOutboxItems
-              .filter((item) => item.table_name === 'products' && item.payload?.id)
-              .map((item) => String(item.payload.id))
-          );
 
           // Sort so canonical prod-170-* IDs are processed first before any duplicates
           const sortedProds = [...prods].sort((a, b) => {
@@ -1762,7 +2128,6 @@ class CloudSyncService {
               const localTs = existingLocal.updated_at ? new Date(existingLocal.updated_at).getTime() : 0;
               const remoteTs = p.updated_at ? new Date(p.updated_at).getTime() : 0;
               if (pendingProductIds.has(p.id) || (localTs > 0 && localTs > remoteTs)) {
-                this.syncProduct(existingLocal).catch(() => {});
                 continue;
               }
             }
@@ -1786,8 +2151,15 @@ class CloudSyncService {
               last_supplier_name: p.last_supplier_name || existingLocal?.last_supplier_name || (isHmf ? 'In-House Kitchen' : 'General Wholesaler'),
               supplier_phone: p.supplier_phone || existingLocal?.supplier_phone || undefined,
               wholesaler_id: p.wholesaler_id || existingLocal?.wholesaler_id || null,
-              loan_account_id: p.loan_account_id || existingLocal?.loan_account_id || null,
-              is_loan_funded: Boolean(p.is_loan_funded ?? existingLocal?.is_loan_funded ?? (p.loan_account_id || existingLocal?.loan_account_id)),
+              loan_account_id:
+                p.loan_account_id !== undefined
+                  ? p.loan_account_id || null
+                  : existingLocal?.loan_account_id || null,
+              is_loan_funded: Boolean(
+                p.loan_account_id !== undefined
+                  ? p.is_loan_funded ?? p.loan_account_id
+                  : existingLocal?.is_loan_funded ?? existingLocal?.loan_account_id
+              ),
               image_url: p.image_url || existingLocal?.image_url || null,
               expiry_date: p.expiry_date || existingLocal?.expiry_date || null,
               is_quick_tap: Boolean(p.is_quick_tap),
@@ -1803,10 +2175,9 @@ class CloudSyncService {
             pulledCount++;
           }
 
-          if (remoteIdsToPurge.length > 0) {
+          if (!useDelta && remoteIdsToPurge.length > 0) {
             await kiranaDb.products.bulkDelete(remoteIdsToPurge).catch(() => {});
             await homemadeDb.products.bulkDelete(remoteIdsToPurge).catch(() => {});
-            this.deleteProductsBulk(remoteIdsToPurge);
           }
         }
       } catch (e) {
@@ -1815,13 +2186,26 @@ class CloudSyncService {
 
       // 2b. Pull Loan Accounts strictly scoped by shop_id
       try {
-        const { data: loans, error } = await supabase
+        let loanQuery = supabase
           .from('loan_accounts')
           .select('*')
           .in('shop_id', shopIdsToPull);
+        if (useDelta && lastDeltaSyncIso) {
+          loanQuery = loanQuery.gte('updated_at', lastDeltaSyncIso);
+        }
+        const { data: loans, error } = await loanQuery;
 
         if (!error && loans && loans.length > 0) {
           for (const l of loans) {
+            const existingLoan = await kiranaDb.loan_accounts.get(l.id).catch(() => undefined);
+            if (existingLoan) {
+              const localTs = existingLoan.updated_at ? new Date(existingLoan.updated_at).getTime() : 0;
+              const remoteTs = l.updated_at ? new Date(l.updated_at).getTime() : 0;
+              if (pendingLoanIds.has(l.id) || (localTs > 0 && localTs > remoteTs)) {
+                continue; // Preserve local loan state
+              }
+            }
+
             const loanRecord: LoanAccount = {
               id: l.id,
               shop_id: l.shop_id || shopId,
@@ -1847,7 +2231,8 @@ class CloudSyncService {
         console.warn('Pull loan_accounts failed:', e);
       }
 
-      // 2c. Pull Wholesalers strictly scoped by shop_id
+      // 2c. Pull Wholesalers strictly scoped by shop_id (skip during background delta sync)
+      if (!useDelta) {
       try {
         const { data: wholesalers, error } = await supabase
           .from('wholesalers')
@@ -1856,6 +2241,15 @@ class CloudSyncService {
 
         if (!error && wholesalers && wholesalers.length > 0) {
           for (const w of wholesalers) {
+            const existingWs = await kiranaDb.wholesalers.get(w.id).catch(() => undefined);
+            if (existingWs) {
+              const localTs = existingWs.updated_at ? new Date(existingWs.updated_at).getTime() : 0;
+              const remoteTs = w.updated_at ? new Date(w.updated_at).getTime() : 0;
+              if (pendingWholesalerIds.has(w.id) || (localTs > 0 && localTs > remoteTs)) {
+                continue; // Preserve local wholesaler state
+              }
+            }
+
             const wsRecord: Wholesaler = {
               id: w.id,
               shop_id: w.shop_id || shopId,
@@ -1878,8 +2272,10 @@ class CloudSyncService {
       } catch (e) {
         console.warn('Pull wholesalers failed:', e);
       }
+      }
 
-      // 3. Pull Customers strictly scoped by shop_id
+      // 3. Pull Customers strictly scoped by shop_id (skip during background delta sync; WebSocket handles live updates)
+      if (!useDelta) {
       try {
         const { data: custs, error } = await supabase
           .from('customers')
@@ -1890,6 +2286,14 @@ class CloudSyncService {
         if (custs && custs.length > 0) {
           for (const c of custs) {
             const isHmf = isHomemadeShopId(c.shop_id) || c.business_type === 'HOMEMADE_FOOD';
+            const targetDb = isHmf ? homemadeDb : kiranaDb;
+            const existingCust = await targetDb.customers.get(c.id).catch(() => undefined);
+
+            // Never overwrite local customer if pending outbox changes exist
+            if (existingCust && pendingCustomerIds.has(c.id)) {
+              continue;
+            }
+
             const customerRecord: Customer = {
               id: c.id,
               shop_id: c.shop_id || (isHmf ? hmfShopId : primaryShopId),
@@ -1898,7 +2302,8 @@ class CloudSyncService {
               phone: c.phone,
               address_landmark: c.address_landmark || null,
               credit_limit: Number(c.credit_limit) || 2000,
-              current_udhari_balance: Number(c.current_udhari_balance) || 0,
+              // Maintain local balance if customer already exists locally and no remote delta is newer
+              current_udhari_balance: existingCust ? existingCust.current_udhari_balance : (Number(c.current_udhari_balance) || 0),
               oldest_unpaid_date: c.oldest_unpaid_date || null,
               last_reminder_sent_at: c.last_reminder_sent_at || null,
               created_at: c.created_at || new Date().toISOString(),
@@ -1945,13 +2350,18 @@ class CloudSyncService {
       } catch (e) {
         console.warn('Pull store users failed:', e);
       }
+      }
 
       // 5. Pull Inventory Logs strictly scoped by shop_id
       try {
-        const { data: logs, error } = await supabase
+        let logQuery = supabase
           .from('inventory_logs')
           .select('*')
           .in('shop_id', shopIdsToPull);
+        if (useDelta && lastDeltaSyncIso) {
+          logQuery = logQuery.gte('created_at', lastDeltaSyncIso);
+        }
+        const { data: logs, error } = await logQuery;
 
         if (error) throw new Error(error.message);
         if (logs && logs.length > 0) {
@@ -1966,6 +2376,8 @@ class CloudSyncService {
               reason_type: l.reason_type,
               unit_cost_at_time: Number(l.unit_cost_at_time) || 0,
               reference_id: l.reference_id || null,
+              loan_account_id: l.loan_account_id || null,
+              is_loan_funded: Boolean(l.is_loan_funded ?? l.loan_account_id),
               notes: l.notes || '',
               created_at: l.created_at || new Date().toISOString(),
             };
@@ -1984,10 +2396,14 @@ class CloudSyncService {
 
       // 6. Pull Khata Transactions strictly scoped by shop_id
       try {
-        const { data: txs, error } = await supabase
+        let txQuery = supabase
           .from('khata_transactions')
           .select('*')
           .in('shop_id', shopIdsToPull);
+        if (useDelta && lastDeltaSyncIso) {
+          txQuery = txQuery.gte('created_at', lastDeltaSyncIso);
+        }
+        const { data: txs, error } = await txQuery;
 
         if (error) throw new Error(error.message);
         if (txs && txs.length > 0) {
@@ -2021,15 +2437,27 @@ class CloudSyncService {
 
       // 7. Pull Sales Invoices strictly scoped by shop_id
       try {
-        const { data: invoices, error } = await supabase
+        let invQuery = supabase
           .from('sales_invoices')
           .select('*')
           .in('shop_id', shopIdsToPull);
+        if (useDelta && lastDeltaSyncIso) {
+          invQuery = invQuery.gte('created_at', lastDeltaSyncIso);
+        }
+        const { data: invoices, error } = await invQuery;
 
         if (error) throw new Error(error.message);
         if (invoices && invoices.length > 0) {
           for (const inv of invoices) {
             const isHmf = isHomemadeShopId(inv.shop_id) || inv.business_type === 'HOMEMADE_FOOD';
+            const targetDb = isHmf ? homemadeDb : kiranaDb;
+            const existingInv = await targetDb.sales_invoices.get(inv.id).catch(() => undefined);
+            if (existingInv) {
+              if (pendingInvoiceIds.has(inv.id) || existingInv.status === 'VOIDED' || existingInv.status === 'RETURNED') {
+                continue; // Preserve local invoice status
+              }
+            }
+
             const invoiceRecord: SalesInvoice = {
               id: inv.id,
               shop_id: inv.shop_id || (isHmf ? hmfShopId : primaryShopId),
@@ -2064,10 +2492,14 @@ class CloudSyncService {
 
       // 8. Pull Sale Items strictly scoped by shop_id
       try {
-        const { data: saleItems, error } = await supabase
+        let siQuery = supabase
           .from('sale_items')
           .select('*')
           .in('shop_id', shopIdsToPull);
+        if (useDelta && lastDeltaSyncIso) {
+          siQuery = siQuery.gte('created_at', lastDeltaSyncIso);
+        }
+        const { data: saleItems, error } = await siQuery;
 
         if (error) throw new Error(error.message);
         if (saleItems && saleItems.length > 0) {
@@ -2084,6 +2516,9 @@ class CloudSyncService {
               unit_selling_price: Number(item.unit_selling_price) || 0,
               unit_purchase_cost: Number(item.unit_purchase_cost || (item as any).unit_cost_price) || 0,
               line_total: Number(item.line_total) || 0,
+              loan_account_id: item.loan_account_id || null,
+              is_loan_funded: Boolean(item.is_loan_funded ?? item.loan_account_id),
+              sale_rate_type: item.sale_rate_type || 'RETAIL_CUSTOMER',
             };
             if (isHmf) {
               await homemadeDb.sale_items.put(itemRecord);
@@ -2098,7 +2533,8 @@ class CloudSyncService {
         console.warn('Pull sale items failed:', e);
       }
 
-      // 9. Pull Daily Galla Sessions strictly scoped by shop_id
+      // 9. Pull Daily Galla Sessions strictly scoped by shop_id (skip during background delta sync)
+      if (!useDelta) {
       try {
         const { data: sessions, error } = await supabase
           .from('daily_galla_sessions')
@@ -2109,6 +2545,14 @@ class CloudSyncService {
         if (sessions && sessions.length > 0) {
           for (const s of sessions) {
             const isHmf = isHomemadeShopId(s.shop_id) || s.business_type === 'HOMEMADE_FOOD';
+            const targetDb = isHmf ? homemadeDb : kiranaDb;
+            const existingSession = await targetDb.daily_galla_sessions.where('session_date').equals(s.session_date).first().catch(() => undefined);
+            if (existingSession) {
+              if (s.session_date === todayDate || pendingGallaDates.has(s.session_date) || pendingGallaDates.has(s.id)) {
+                continue; // Never overwrite today's register cash or sessions with pending cash movement
+              }
+            }
+
             const sessionRecord: DailyGallaSession = {
               id: s.id,
               shop_id: s.shop_id || (isHmf ? hmfShopId : primaryShopId),
@@ -2134,13 +2578,18 @@ class CloudSyncService {
       } catch (e) {
         console.warn('Pull daily_galla_sessions failed:', e);
       }
+      }
 
       // 10. Pull Expenses and Drawings strictly scoped by shop_id
       try {
-        const { data: expenses, error } = await supabase
+        let expQuery = supabase
           .from('expenses_and_drawings')
           .select('*')
           .in('shop_id', shopIdsToPull);
+        if (useDelta && lastDeltaSyncIso) {
+          expQuery = expQuery.gte('created_at', lastDeltaSyncIso);
+        }
+        const { data: expenses, error } = await expQuery;
 
         if (error) throw new Error(error.message);
         if (expenses && expenses.length > 0) {
@@ -2169,6 +2618,92 @@ class CloudSyncService {
         console.warn('Pull expenses_and_drawings failed:', e);
       }
 
+      // 10b. Pull Inventory Lots (FIFO Stock Tranches) strictly scoped by shop_id
+      try {
+        let lotQuery = supabase
+          .from('inventory_lots')
+          .select('*')
+          .in('shop_id', shopIdsToPull);
+        if (useDelta && lastDeltaSyncIso) {
+          lotQuery = lotQuery.gte('updated_at', lastDeltaSyncIso);
+        }
+        const { data: lots, error } = await lotQuery;
+
+        if (!error && lots && lots.length > 0) {
+          for (const l of lots) {
+            const isHmf = isHomemadeShopId(l.shop_id) || l.business_type === 'HOMEMADE_FOOD';
+            const lotRecord: InventoryLot = {
+              id: l.id,
+              shop_id: l.shop_id || (isHmf ? hmfShopId : primaryShopId),
+              business_type: isHmf ? 'HOMEMADE_FOOD' : 'KIRANA_RETAIL',
+              product_id: l.product_id,
+              funding_source: l.funding_source || (l.loan_account_id ? 'LOAN' : 'OWN_CAPITAL'),
+              loan_account_id: l.loan_account_id || null,
+              initial_qty: Number(l.initial_qty) || 0,
+              remaining_qty: Number(l.remaining_qty) || 0,
+              unit_cost: Number(l.unit_cost) || 0,
+              supplier_name: l.supplier_name || null,
+              reference_log_id: l.reference_log_id || null,
+              created_at: l.created_at || new Date().toISOString(),
+              updated_at: l.updated_at || undefined,
+            };
+            if (isHmf) {
+              await homemadeDb.inventory_lots.put(lotRecord).catch(() => {});
+            } else {
+              await kiranaDb.inventory_lots.put(lotRecord).catch(() => {});
+            }
+            await db.inventory_lots.put(lotRecord).catch(() => {});
+            pulledCount++;
+          }
+        }
+      } catch (e) {
+        console.warn('Pull inventory_lots failed:', e);
+      }
+
+      // 10c. Pull Sale Item Lot Allocations strictly scoped by shop_id
+      try {
+        let allocQuery = supabase
+          .from('sale_item_lot_allocations')
+          .select('*')
+          .in('shop_id', shopIdsToPull);
+        if (useDelta && lastDeltaSyncIso) {
+          allocQuery = allocQuery.gte('created_at', lastDeltaSyncIso);
+        }
+        const { data: allocs, error } = await allocQuery;
+
+        if (!error && allocs && allocs.length > 0) {
+          for (const a of allocs) {
+            const isHmf = isHomemadeShopId(a.shop_id) || a.business_type === 'HOMEMADE_FOOD';
+            const allocRecord: SaleItemLotAllocation = {
+              id: a.id,
+              shop_id: a.shop_id || (isHmf ? hmfShopId : primaryShopId),
+              business_type: isHmf ? 'HOMEMADE_FOOD' : 'KIRANA_RETAIL',
+              sale_item_id: a.sale_item_id,
+              invoice_id: a.invoice_id,
+              product_id: a.product_id,
+              lot_id: a.lot_id,
+              funding_source: a.funding_source || (a.loan_account_id ? 'LOAN' : 'OWN_CAPITAL'),
+              loan_account_id: a.loan_account_id || null,
+              qty_allocated: Number(a.qty_allocated) || 0,
+              unit_cost: Number(a.unit_cost) || 0,
+              unit_selling_price: Number(a.unit_selling_price) || 0,
+              revenue_amount: Number(a.revenue_amount) || 0,
+              cogs_amount: Number(a.cogs_amount) || 0,
+              created_at: a.created_at || new Date().toISOString(),
+            };
+            if (isHmf) {
+              await homemadeDb.sale_item_lot_allocations.put(allocRecord).catch(() => {});
+            } else {
+              await kiranaDb.sale_item_lot_allocations.put(allocRecord).catch(() => {});
+            }
+            await db.sale_item_lot_allocations.put(allocRecord).catch(() => {});
+            pulledCount++;
+          }
+        }
+      } catch (e) {
+        console.warn('Pull sale_item_lot_allocations failed:', e);
+      }
+
       // 11. ACID Reconciliation: Recompute stock & udhari deterministically from deltas across both databases
       await Promise.all([
         kiranaDb.reconcileAllStockAndBalances().catch(() => { }),
@@ -2177,12 +2712,21 @@ class CloudSyncService {
       await HomemadeFoodService.repairMixedBusinessProducts();
 
       const now = new Date().toISOString();
+      this.lastPullCompletedAtMs = Date.now();
+      if (typeof localStorage !== 'undefined') {
+        // 5s overlap prevents missing edge-timestamp rows on subsequent delta pulls
+        localStorage.setItem(deltaStorageKey, new Date(this.lastPullCompletedAtMs - 5000).toISOString());
+      }
       this.setStatus({
         isSyncing: false,
         lastSyncedAt: now,
         status: 'synced',
         message: `Cloud sync complete! Pulled ${pulledCount} items and reconciled ledger deltas for shop.`,
       });
+
+      if (pulledCount > 0 && typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('kirana-db-updated', { detail: { type: 'cloud-pull', pulledCount } }));
+      }
 
       return { success: true, pulledCount, errors };
     } catch (err: unknown) {
@@ -2193,6 +2737,10 @@ class CloudSyncService {
         message: `Pull failed: ${msg}`,
       });
       return { success: false, pulledCount, errors: [msg] };
+    } finally {
+      clearTimeout(watchdog);
+      this.activeAction = 'NONE';
+      this.setStatus({ isSyncing: false, activeAction: 'NONE' });
     }
   }
 
@@ -2312,9 +2860,15 @@ class CloudSyncService {
   }
 
   /**
-   * Outbox Processor: Sequentially flushes pending local mutations to Supabase cloud
+   * Outbox Processor: Sequentially flushes pending local mutations to Supabase cloud.
+   * In MANUAL mode (default), background auto-flushes are skipped to guarantee 100% offline-first local speed.
+   * Pass force = true when user explicitly clicks "Push All Tables to Supabase Cloud".
    */
-  async flushOutbox(): Promise<{ processedCount: number; errors: string[] }> {
+  async flushOutbox(force?: boolean): Promise<{ processedCount: number; errors: string[] }> {
+    if (!force && this.getSyncMode() === 'MANUAL') {
+      return { processedCount: 0, errors: [] };
+    }
+
     if (!supabase) {
       return { processedCount: 0, errors: ['Supabase client not configured'] };
     }

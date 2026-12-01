@@ -11,6 +11,7 @@ import { db } from '../../db/db';
 import { GallaService } from '../../services/gallaService';
 import { getActiveShopId, getActiveBusinessType } from '../../services/tenantManager';
 import { formatINR, roundCurrency } from '../../utils/math';
+import { useAuth } from '../../context/AuthContext';
 import {
   Wallet,
   PlusCircle,
@@ -29,6 +30,7 @@ interface GallaViewProps {
 }
 
 export const GallaView: React.FC<GallaViewProps> = ({ shopProfile }) => {
+  const { canEditData } = useAuth();
   const activeBizType = shopProfile?.business_type || getActiveBusinessType();
   const activeShopId = shopProfile?.id || getActiveShopId(activeBizType);
 
@@ -148,15 +150,17 @@ export const GallaView: React.FC<GallaViewProps> = ({ shopProfile }) => {
           </p>
         </div>
 
-        <button
-          type="button"
-          data-testid="open-expense-modal-btn"
-          onClick={() => setIsExpenseModalOpen(true)}
-          className="px-4 py-2.5 bg-red-600 hover:bg-red-700 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-sm transition"
-        >
-          <Plus className="w-4 h-4" />
-          <span>Record Shop Expense / Drawing [N]</span>
-        </button>
+        {canEditData && (
+          <button
+            type="button"
+            data-testid="open-expense-modal-btn"
+            onClick={() => setIsExpenseModalOpen(true)}
+            className="px-4 py-2.5 bg-red-600 hover:bg-red-700 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-sm transition"
+          >
+            <Plus className="w-4 h-4" />
+            <span>Record Shop Expense / Drawing [N]</span>
+          </button>
+        )}
       </div>
 
       {/* Cash Drawer Flow Cards (REQ-13 & REQ-22) */}
@@ -170,25 +174,27 @@ export const GallaView: React.FC<GallaViewProps> = ({ shopProfile }) => {
           <div className="text-xl font-bold text-slate-800 dark:text-slate-100" data-testid="galla-opening-cash">
             {formatINR(session.opening_cash)}
           </div>
-          <div className="flex gap-1 pt-1">
-            <input
-              type="number"
-              step="10"
-              data-testid="opening-cash-input"
-              value={openingCashInput}
-              onChange={(e) => setOpeningCashInput(e.target.value)}
-              className="w-full px-2 py-1 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-white"
-              placeholder="Opening ₹"
-            />
-            <button
-              type="button"
-              data-testid="save-opening-cash-btn"
-              onClick={handleUpdateOpeningCash}
-              className="px-2 py-1 bg-slate-800 hover:bg-slate-900 dark:bg-slate-700 dark:hover:bg-slate-600 text-white text-[10px] font-bold rounded-lg transition"
-            >
-              Set
-            </button>
-          </div>
+          {canEditData && (
+            <div className="flex gap-1 pt-1">
+              <input
+                type="number"
+                step="10"
+                data-testid="opening-cash-input"
+                value={openingCashInput}
+                onChange={(e) => setOpeningCashInput(e.target.value)}
+                className="w-full px-2 py-1 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-white"
+                placeholder="Opening ₹"
+              />
+              <button
+                type="button"
+                data-testid="save-opening-cash-btn"
+                onClick={handleUpdateOpeningCash}
+                className="px-2 py-1 bg-slate-800 hover:bg-slate-900 dark:bg-slate-700 dark:hover:bg-slate-600 text-white text-[10px] font-bold rounded-lg transition"
+              >
+                Set
+              </button>
+            </div>
+          )}
         </div>
 
         {/* 2. Cash Sales Today */}
@@ -261,21 +267,24 @@ export const GallaView: React.FC<GallaViewProps> = ({ shopProfile }) => {
                   type="number"
                   step="1"
                   min="0"
+                  disabled={!canEditData}
                   data-testid="counted-cash-input"
                   value={countedCashInput}
                   onChange={(e) => setCountedCashInput(e.target.value)}
-                  placeholder="Enter counted physical cash..."
-                  className="w-full pl-8 pr-3.5 py-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-xl text-base font-bold text-slate-900 dark:text-white focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                  placeholder={canEditData ? 'Enter counted physical cash...' : 'Read-only spectator mode'}
+                  className="w-full pl-8 pr-3.5 py-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-xl text-base font-bold text-slate-900 dark:text-white focus:ring-2 focus:ring-blue-500 focus:outline-none disabled:opacity-50"
                 />
               </div>
-              <button
-                type="button"
-                data-testid="reconcile-btn"
-                onClick={handleReconcileEvening}
-                className="px-4 py-2.5 bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-700 text-white rounded-xl text-xs font-bold transition shadow-xs"
-              >
-                Reconcile
-              </button>
+              {canEditData && (
+                <button
+                  type="button"
+                  data-testid="reconcile-btn"
+                  onClick={handleReconcileEvening}
+                  className="px-4 py-2.5 bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-700 text-white rounded-xl text-xs font-bold transition shadow-xs"
+                >
+                  Reconcile
+                </button>
+              )}
             </div>
           </div>
 

@@ -1,27 +1,41 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, Suspense, lazy } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db, kiranaDb, homemadeDb, getActiveDb } from './db/db';
 import { BusinessType } from './types';
 import { Shell, ActiveTab } from './components/layout/Shell';
 import { POSView } from './components/pos/POSView';
-import { InventoryView } from './components/inventory/InventoryView';
-import { KhataView } from './components/khata/KhataView';
-import { GallaView } from './components/galla/GallaView';
-import { ReportsView } from './components/reports/ReportsView';
-import { SettingsView } from './components/settings/SettingsView';
 import { ThemeProvider } from './context/ThemeContext';
 import { AuthProvider, useAuth } from './context/AuthContext';
-import { AuthPage } from './components/auth/AuthPage';
 import { ErrorBoundary } from './components/common/ErrorBoundary';
-import { Sparkles, PlusCircle, CloudDownload } from 'lucide-react';
-import {
-  MAHARASHTRA_105_KIRANA_CATALOG,
-  MAHARASHTRA_170_KIRANA_CATALOG,
-  bulkImportKiranaProducts,
-} from './services/csvCatalogImporter';
+import { PlusCircle, CloudDownload } from 'lucide-react';
 import { cloudSyncService } from './services/cloudSyncService';
 import { filterProductsForBusiness, getBaseKiranaShopId } from './utils/businessFirewall';
 import { getActiveShopId, getActiveBusinessType } from './services/tenantManager';
+
+const InventoryView = lazy(() =>
+  import('./components/inventory/InventoryView').then((m) => ({ default: m.InventoryView }))
+);
+const KhataView = lazy(() =>
+  import('./components/khata/KhataView').then((m) => ({ default: m.KhataView }))
+);
+const GallaView = lazy(() =>
+  import('./components/galla/GallaView').then((m) => ({ default: m.GallaView }))
+);
+const ReportsView = lazy(() =>
+  import('./components/reports/ReportsView').then((m) => ({ default: m.ReportsView }))
+);
+const SettingsView = lazy(() =>
+  import('./components/settings/SettingsView').then((m) => ({ default: m.SettingsView }))
+);
+const AuthPage = lazy(() =>
+  import('./components/auth/AuthPage').then((m) => ({ default: m.AuthPage }))
+);
+
+const LazyTabFallback: React.FC = () => (
+  <div className="flex items-center justify-center h-64 text-sm text-slate-400">
+    Loading module...
+  </div>
+);
 
 const MainApp: React.FC = () => {
   const { user, isOfflineGuest, isLoading: authLoading } = useAuth();
@@ -39,68 +53,59 @@ const MainApp: React.FC = () => {
         if (typeof localStorage !== 'undefined') {
           localStorage.setItem('kirana_active_business_type', 'KIRANA_RETAIL');
           localStorage.setItem('kirana_active_shop_id', 'current_shop');
+          localStorage.setItem('kirana_sync_mode', 'MANUAL');
         }
+        cloudSyncService.setSyncMode('MANUAL');
+        cloudSyncService.unsubscribeRealtime();
+        cloudSyncService.resetSyncingState();
 
-        // One-time clean reset of the exact 170 CSV products for Laxmi Vatsalya General Store
-        // Wipes all legacy prod-105-* and prod-csv-* duplicates and stale sync_outbox entries
-        const exactResetDone =
-          typeof localStorage !== 'undefined' &&
-          localStorage.getItem('laxmi_vatsalya_clean_170_v3') === 'done';
+        // Purge any auto-seeded / sample / fake products (prod-001..025, prod-105-*, prod-csv-*, prod-170-*)
+        // so only manually added products remain in inventory (both on existing and new device logins).
+        const isAutoSampleId = (id: string) =>
+          id.startsWith('prod-105-') ||
+          id.startsWith('prod-csv-') ||
+          id.startsWith('prod-170-') ||
+          /^prod-0(0[1-9]|1[0-9]|2[0-5])$/.test(id);
 
-        if (!exactResetDone) {
-          if (typeof localStorage !== 'undefined') {
-            localStorage.removeItem('kirana_deleted_product_ids');
-          }
-          await Promise.all([
-            kiranaDb.sync_outbox.clear().catch(() => {}),
-            homemadeDb.sync_outbox.clear().catch(() => {}),
-            kiranaDb.products.clear().catch(() => {}),
-            homemadeDb.products.clear().catch(() => {}),
+        try {
+          const [kiranaProds, hmfProds] = await Promise.all([
+            kiranaDb.products.toArray().catch(() => []),
+            homemadeDb.products.toArray().catch(() => []),
           ]);
-          await db.updateShopProfile({
-            id: 'current_shop',
-            shop_id: 'current_shop',
-            business_type: 'KIRANA_RETAIL',
-            shop_name: 'Laxmi Vatsalya Kirana & General Store',
-            owner_name: 'Pandurang Paradkar',
-            phone: '9404380326',
-            upi_vpa: 'kirana@upi',
-          }).catch(() => {});
-          await bulkImportKiranaProducts(MAHARASHTRA_170_KIRANA_CATALOG);
-          if (typeof localStorage !== 'undefined') {
-            localStorage.setItem('laxmi_vatsalya_clean_170_v3', 'done');
+          const kiranaFakeIds = kiranaProds.filter((p) => isAutoSampleId(p.id)).map((p) => p.id);
+          const hmfFakeIds = hmfProds.filter((p) => isAutoSampleId(p.id)).map((p) => p.id);
+
+          if (kiranaFakeIds.length > 0) {
+            await kiranaDb.products.bulkDelete(kiranaFakeIds).catch(() => {});
           }
-        } else {
-          // Clean any residual legacy duplicate IDs (prod-105-*, prod-csv-*) before cloud pull
-          try {
-            const existing = await kiranaDb.products.toArray();
-            const seenNames = new Set<string>();
-            const dupIds: string[] = [];
-            for (const p of existing) {
-              if (p.id.startsWith('prod-105-') || p.id.startsWith('prod-csv-')) {
-                dupIds.push(p.id);
-                continue;
-              }
-              const norm = (p.name || '').trim().toLowerCase();
-              if (norm && seenNames.has(norm)) {
-                dupIds.push(p.id);
-                continue;
-              }
-              if (norm) seenNames.add(norm);
-            }
-            if (dupIds.length > 0) {
-              await kiranaDb.products.bulkDelete(dupIds);
-              cloudSyncService.deleteProductsBulk(dupIds);
-            }
-          } catch {
-            // ignore
+          if (hmfFakeIds.length > 0) {
+            await homemadeDb.products.bulkDelete(hmfFakeIds).catch(() => {});
           }
+
+          // Also clear any pending outbox items for those sample products
+          const cleanOutbox = async (targetDb: typeof kiranaDb) => {
+            const pending = await targetDb.sync_outbox.where('status').equals('PENDING').toArray().catch(() => []);
+            const sampleOutboxIds = pending
+              .filter((item) => item.table_name === 'products' && item.payload?.id && isAutoSampleId(String(item.payload.id)))
+              .map((item) => item.id);
+            if (sampleOutboxIds.length > 0) {
+              await targetDb.sync_outbox.bulkDelete(sampleOutboxIds).catch(() => {});
+            }
+          };
+          await Promise.all([cleanOutbox(kiranaDb), cleanOutbox(homemadeDb)]);
+        } catch {
+          // ignore
         }
 
-        // Pull latest state from cloud (respecting deleted tombstones & deduplicating)
-        await cloudSyncService.pullAllFromCloud().catch((err) => {
-          console.warn('Initial cloud pull failed (offline or network):', err);
-        });
+        // In MANUAL mode (default), skip automatic startup cloud pull when local products exist.
+        // The app opens instantly from local offline Dexie database with 0 network delay, 0 conflicts, and 0 egress.
+        // User pulls explicitly via the "Pull Cloud Records into Device" button whenever needed.
+        if (cloudSyncService.getSyncMode() === 'AUTO') {
+          const hasLocalProducts = (await kiranaDb.products.count().catch(() => 0)) > 0;
+          await cloudSyncService.pullAllFromCloud({ deltaOnly: hasLocalProducts }).catch((err) => {
+            console.warn('Initial cloud pull failed (offline or network):', err);
+          });
+        }
       }
       if (mounted) setIsDbReady(true);
     });
@@ -227,7 +232,11 @@ const MainApp: React.FC = () => {
 
   // Standard Gateway: Start with Login & Registration Page unless already authenticated or in offline guest mode
   if (!user && !isOfflineGuest) {
-    return <AuthPage />;
+    return (
+      <Suspense fallback={<LazyTabFallback />}>
+        <AuthPage />
+      </Suspense>
+    );
   }
 
   const isStoreFreshEmpty = products && products.length === 0;
@@ -259,25 +268,7 @@ const MainApp: React.FC = () => {
               onClick={async () => {
                 setIsRecovering(true);
                 try {
-                  await bulkImportKiranaProducts(MAHARASHTRA_170_KIRANA_CATALOG);
-                } finally {
-                  setIsRecovering(false);
-                }
-              }}
-              disabled={isRecovering}
-              className="px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-xs font-bold flex items-center gap-1.5 transition shadow-xs disabled:opacity-50"
-            >
-              <Sparkles className="w-3.5 h-3.5" />
-              {isRecovering ? 'Restoring...' : '⚡ 1-Click Load 170 Marathi/English Products'}
-            </button>
-            <button
-              onClick={async () => {
-                setIsRecovering(true);
-                try {
-                  const res = await cloudSyncService.restoreProductsFromCloudOrArchive();
-                  if (res.restoredCount === 0) {
-                    await bulkImportKiranaProducts(MAHARASHTRA_170_KIRANA_CATALOG);
-                  }
+                  await cloudSyncService.restoreProductsFromCloudOrArchive();
                 } finally {
                   setIsRecovering(false);
                 }
@@ -305,15 +296,17 @@ const MainApp: React.FC = () => {
           shopProfile={shopProfile}
         />
       )}
-      {activeTab === 'inventory' && (
-        <InventoryView products={products || []} shopProfile={shopProfile} />
-      )}
-      {activeTab === 'khata' && (
-        <KhataView customers={customers || []} shopProfile={shopProfile} />
-      )}
-      {activeTab === 'galla' && <GallaView shopProfile={shopProfile} />}
-      {activeTab === 'reports' && <ReportsView shopProfile={shopProfile} />}
-      {activeTab === 'settings' && <SettingsView />}
+      <Suspense fallback={<LazyTabFallback />}>
+        {activeTab === 'inventory' && (
+          <InventoryView products={products || []} shopProfile={shopProfile} />
+        )}
+        {activeTab === 'khata' && (
+          <KhataView customers={customers || []} shopProfile={shopProfile} />
+        )}
+        {activeTab === 'galla' && <GallaView shopProfile={shopProfile} />}
+        {activeTab === 'reports' && <ReportsView shopProfile={shopProfile} />}
+        {activeTab === 'settings' && <SettingsView />}
+      </Suspense>
     </Shell>
   );
 };

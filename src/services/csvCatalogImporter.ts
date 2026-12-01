@@ -562,12 +562,14 @@ export async function bulkImportKiranaProducts(
     await db.sync_outbox.bulkPut(outboxEntries);
   });
 
-  if (obsoleteDuplicateIds.size > 0) {
+  if (obsoleteDuplicateIds.size > 0 && cloudSyncService.getSyncMode() === 'AUTO') {
     cloudSyncService.deleteProductsBulk(Array.from(obsoleteDuplicateIds));
   }
 
-  // Trigger non-blocking cloud sync to Supabase
-  cloudSyncService.syncAllToCloud().catch(() => {});
+  // Trigger non-blocking cloud sync to Supabase only if AUTO mode is explicitly active
+  if (cloudSyncService.getSyncMode() === 'AUTO') {
+    cloudSyncService.syncAllToCloud().catch(() => {});
+  }
 
   const totalProducts = await db.products.count();
   return { importedCount, updatedCount, totalProducts };

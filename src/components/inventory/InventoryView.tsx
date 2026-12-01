@@ -8,16 +8,13 @@ import { WholesalerPurchaseModal } from './WholesalerPurchaseModal';
 import { InventoryService } from '../../services/inventoryService';
 import { filterProductsForBusiness, getActiveBusinessType } from '../../utils/businessFirewall';
 import {
-  MAHARASHTRA_105_KIRANA_CATALOG,
-  MAHARASHTRA_170_KIRANA_CATALOG,
   parseKiranaCatalogCsv,
   bulkImportKiranaProducts,
-  export105KiranaCatalogCsvString,
-  export170KiranaCatalogCsvString,
 } from '../../services/csvCatalogImporter';
 import { normalizeProductImageToSquare, generateSmartProductThumbnail } from '../../utils/productImageEngine';
 import { formatINR, calculateProfitMarginPercent } from '../../utils/math';
 import { db, kiranaDb, homemadeDb, getActiveDb } from '../../db/db';
+import { useAuth } from '../../context/AuthContext';
 import {
   Package,
   Plus,
@@ -51,6 +48,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   shopProfile,
   onRefresh,
 }) => {
+  const { canEditData } = useAuth();
   const isTestEnv = typeof import.meta !== 'undefined' && import.meta.env?.MODE === 'test';
   const activeBusinessType: BusinessType =
     (isTestEnv && shopProfile?.business_type === 'HOMEMADE_FOOD' && typeof localStorage !== 'undefined' && localStorage.getItem('kirana_active_business_type') === 'HOMEMADE_FOOD')
@@ -282,69 +280,6 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
     }
   };
 
-  // Handle 1-Click Load of 25 Standard Indian Kirana Products
-  const handleLoad25SampleProducts = async () => {
-    setIsImportingCsv(true);
-    setImportFeedback(null);
-    try {
-      await db.seedDemoProducts();
-      setImportFeedback('✨ Loaded 25 standard Indian Kirana sample products successfully!');
-      if (onRefresh) onRefresh();
-    } catch (err: any) {
-      alert(`Failed to load sample products: ${err.message}`);
-    } finally {
-      setIsImportingCsv(false);
-    }
-  };
-
-  // Handle 1-Click Built-in 105 Maharashtra Kirana Catalog Import
-  const handleImport105BuiltInCatalog = async () => {
-    setIsImportingCsv(true);
-    setImportFeedback(null);
-    try {
-      const res = await bulkImportKiranaProducts(MAHARASHTRA_105_KIRANA_CATALOG);
-      setImportFeedback(
-        `✅ Loaded all 105 Maharashtra Kirana products (${res.importedCount} added, ${res.updatedCount} refreshed) with 160x160px images, GS1 barcodes & Marathi/Hinglish search keywords!`
-      );
-      if (onRefresh) onRefresh();
-    } catch (err: any) {
-      alert(`105-Product Import failed: ${err.message}`);
-    } finally {
-      setIsImportingCsv(false);
-    }
-  };
-
-  // Handle 1-Click Built-in 170 Maharashtra Kirana Master Catalog Import
-  const handleImport170MasterCatalog = async () => {
-    setIsImportingCsv(true);
-    setImportFeedback(null);
-    try {
-      const res = await bulkImportKiranaProducts(MAHARASHTRA_170_KIRANA_CATALOG);
-      setImportFeedback(
-        `✅ Loaded all 170 Maharashtra Kirana master products (${res.importedCount} added, ${res.updatedCount} refreshed) with 160x160px images, GS1 barcodes & Marathi/Hinglish search keywords!`
-      );
-      if (onRefresh) onRefresh();
-    } catch (err: any) {
-      alert(`170-Product Import failed: ${err.message}`);
-    } finally {
-      setIsImportingCsv(false);
-    }
-  };
-
-  // Handle downloading the Maharashtra Kirana catalog CSV
-  const handleDownloadSample105Csv = () => {
-    const csvContent = export170KiranaCatalogCsvString();
-    const blob = new Blob(['\uFEFF' + csvContent], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = 'Untitled_spreadsheet.csv';
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-  };
-
   // Handle 1-Click Drag-and-Drop or Click Image Replacement on any Inventory row
   const handleRowImageReplace = async (product: Product, file: File) => {
     try {
@@ -373,39 +308,32 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5 w-full sm:w-auto">
-          <button
-            type="button"
-            data-testid="import-csv-sheet-btn"
-            onClick={() => {
-              setImportFeedback(null);
-              setIsImportModalOpen(true);
-            }}
-            className="flex-1 sm:flex-initial px-3.5 py-2.5 bg-purple-700 hover:bg-purple-800 text-white rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 shadow-sm transition"
-          >
-            <Upload className="w-4 h-4" />
-            <span>📥 Import Kirana Catalog</span>
-          </button>
+          {canEditData && (
+            <>
+              <button
+                type="button"
+                data-testid="import-csv-sheet-btn"
+                onClick={() => {
+                  setImportFeedback(null);
+                  setIsImportModalOpen(true);
+                }}
+                className="flex-1 sm:flex-initial px-3.5 py-2.5 bg-purple-700 hover:bg-purple-800 text-white rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 shadow-sm transition"
+              >
+                <Upload className="w-4 h-4" />
+                <span>📥 Import CSV</span>
+              </button>
 
-          <button
-            type="button"
-            data-testid="load-25-kirana-demo-btn"
-            disabled={isImportingCsv}
-            onClick={handleLoad25SampleProducts}
-            className="flex-1 sm:flex-initial px-3.5 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 shadow-sm transition disabled:opacity-50"
-          >
-            <Sparkles className="w-4 h-4" />
-            <span>✨ Load 25 Sample Kirana Products</span>
-          </button>
-
-          <button
-            type="button"
-            data-testid="open-wholesaler-purchase-btn"
-            onClick={() => setIsPurchaseModalOpen(true)}
-            className="flex-1 sm:flex-initial px-3.5 py-2.5 bg-emerald-700 hover:bg-emerald-800 text-white rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 shadow-sm transition"
-          >
-            <Truck className="w-4 h-4" />
-            <span>📥 Wholesaler Inward (GRN)</span>
-          </button>
+              <button
+                type="button"
+                data-testid="open-wholesaler-purchase-btn"
+                onClick={() => setIsPurchaseModalOpen(true)}
+                className="flex-1 sm:flex-initial px-3.5 py-2.5 bg-emerald-700 hover:bg-emerald-800 text-white rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 shadow-sm transition"
+              >
+                <Truck className="w-4 h-4" />
+                <span>📥 Wholesaler Inward (GRN)</span>
+              </button>
+            </>
+          )}
 
           <button
             type="button"
@@ -417,14 +345,16 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
             <span>🚛 Wholesalers &amp; Reorder</span>
           </button>
 
-          <button
-            onClick={handleOpenAdd}
-            data-testid="add-kirana-product-btn"
-            className="flex-1 sm:flex-initial px-4 py-2.5 bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-700 text-white rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 shadow-sm transition"
-          >
-            <Plus className="w-4 h-4" />
-            <span>➕ Add New Product [N]</span>
-          </button>
+          {canEditData && (
+            <button
+              onClick={handleOpenAdd}
+              data-testid="add-kirana-product-btn"
+              className="flex-1 sm:flex-initial px-4 py-2.5 bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-700 text-white rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 shadow-sm transition"
+            >
+              <Plus className="w-4 h-4" />
+              <span>➕ Add New Product [N]</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -494,55 +424,6 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                 className="hidden"
               />
             </label>
-
-            {/* Option B: 1-Click Load Built-in 105 Maharashtra Kirana Catalog */}
-            <div className="border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 rounded-2xl p-5 flex flex-col justify-between space-y-3">
-              <div className="space-y-1">
-                <span className="inline-block px-2 py-0.5 rounded-md bg-orange-100 dark:bg-orange-950 text-orange-800 dark:text-orange-300 text-[10px] font-extrabold uppercase">
-                  Instant 1-Click Preset
-                </span>
-                <h4 className="text-sm font-bold text-slate-900 dark:text-white">
-                  170-Product Maharashtra Kirana Master Catalog
-                </h4>
-                <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                  Pre-loaded with all 170 Marathi + English items (तूर डाळ, साखर, शेंगदाणे, मसाले, सोसायटी चहा, संतूर साबण, विम बार, पॅराशूट, इ.) with 160x160px pack illustrations &amp; Hinglish F2 keywords.
-                </p>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  disabled={isImportingCsv}
-                  data-testid="import-170-master-btn"
-                  onClick={handleImport170MasterCatalog}
-                  className="flex-1 py-2.5 px-4 bg-purple-700 hover:bg-purple-800 text-white rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 shadow-sm transition disabled:opacity-50"
-                >
-                  <Sparkles className="w-4 h-4" />
-                  <span>{isImportingCsv ? 'Importing 170 Items...' : '⚡ Load 170 Master Products'}</span>
-                </button>
-
-                <button
-                  type="button"
-                  disabled={isImportingCsv}
-                  data-testid="import-105-maharashtra-btn"
-                  onClick={handleImport105BuiltInCatalog}
-                  className="py-2.5 px-3 bg-slate-100 hover:bg-slate-200 dark:bg-slate-700 dark:hover:bg-slate-600 text-slate-800 dark:text-slate-200 rounded-xl text-xs font-bold flex items-center justify-center gap-1 transition disabled:opacity-50"
-                  title="Legacy 105 Preset"
-                >
-                  <span>105 Preset</span>
-                </button>
-
-                <button
-                  type="button"
-                  data-testid="download-105-csv-template-btn"
-                  onClick={handleDownloadSample105Csv}
-                  className="py-2.5 px-3 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 rounded-xl text-xs font-semibold transition"
-                  title="Download Untitled_spreadsheet.csv template"
-                >
-                  📄 Download CSV
-                </button>
-              </div>
-            </div>
           </div>
         </div>
       )}
@@ -866,46 +747,54 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
 
                         {/* Quick Stock In / Out Steppers (REQ-05) */}
                         <td className="p-3 text-center">
-                          <div className="flex items-center justify-center gap-1.5">
-                            <button
-                              onClick={() => handleOpenStockIn(p)}
-                              data-testid={`stock-in-btn-${p.id}`}
-                              title="➕ + Restock (Purchase In)"
-                              className="px-2 py-1.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 text-emerald-700 dark:text-emerald-300 transition flex items-center gap-1 text-[11px] font-bold"
-                            >
-                              <PlusCircle className="w-3.5 h-3.5 shrink-0" />
-                              <span className="hidden xl:inline">➕ + Restock</span>
-                            </button>
-                            <button
-                              onClick={() => handleOpenStockOut(p)}
-                              data-testid={`stock-out-btn-${p.id}`}
-                              title="🏠 - Home Use / Damaged"
-                              className="px-2 py-1.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 hover:bg-amber-100 dark:hover:bg-amber-900/60 text-amber-700 dark:text-amber-300 transition flex items-center gap-1 text-[11px] font-bold"
-                            >
-                              <MinusCircle className="w-3.5 h-3.5 shrink-0" />
-                              <span className="hidden xl:inline">🏠 - Home Use / Damaged</span>
-                            </button>
-                          </div>
+                          {canEditData ? (
+                            <div className="flex items-center justify-center gap-1.5">
+                              <button
+                                onClick={() => handleOpenStockIn(p)}
+                                data-testid={`stock-in-btn-${p.id}`}
+                                title="➕ + Restock (Purchase In)"
+                                className="px-2 py-1.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 text-emerald-700 dark:text-emerald-300 transition flex items-center gap-1 text-[11px] font-bold"
+                              >
+                                <PlusCircle className="w-3.5 h-3.5 shrink-0" />
+                                <span className="hidden xl:inline">➕ + Restock</span>
+                              </button>
+                              <button
+                                onClick={() => handleOpenStockOut(p)}
+                                data-testid={`stock-out-btn-${p.id}`}
+                                title="🏠 - Home Use / Damaged"
+                                className="px-2 py-1.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 hover:bg-amber-100 dark:hover:bg-amber-900/60 text-amber-700 dark:text-amber-300 transition flex items-center gap-1 text-[11px] font-bold"
+                              >
+                                <MinusCircle className="w-3.5 h-3.5 shrink-0" />
+                                <span className="hidden xl:inline">🏠 - Home Use / Damaged</span>
+                              </button>
+                            </div>
+                          ) : (
+                            <span className="text-[10px] font-semibold text-slate-400">Read-Only</span>
+                          )}
                         </td>
 
                         {/* Actions */}
                         <td className="p-3 text-center">
-                          <div className="flex items-center justify-center gap-1">
-                            <button
-                              onClick={() => handleOpenEdit(p)}
-                              title="Edit Product"
-                              className="p-1.5 rounded-lg text-slate-500 dark:text-slate-400 hover:text-blue-700 dark:hover:text-blue-400 hover:bg-slate-100 dark:hover:bg-slate-800 transition"
-                            >
-                              <Edit2 className="w-3.5 h-3.5" />
-                            </button>
-                            <button
-                              onClick={() => handleDelete(p)}
-                              title="Delete Product"
-                              className="p-1.5 rounded-lg text-slate-400 hover:text-red-700 dark:hover:text-red-400 hover:bg-slate-100 dark:hover:bg-slate-800 transition"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          </div>
+                          {canEditData ? (
+                            <div className="flex items-center justify-center gap-1">
+                              <button
+                                onClick={() => handleOpenEdit(p)}
+                                title="Edit Product"
+                                className="p-1.5 rounded-lg text-slate-500 dark:text-slate-400 hover:text-blue-700 dark:hover:text-blue-400 hover:bg-slate-100 dark:hover:bg-slate-800 transition"
+                              >
+                                <Edit2 className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                onClick={() => handleDelete(p)}
+                                title="Delete Product"
+                                className="p-1.5 rounded-lg text-slate-400 hover:text-red-700 dark:hover:text-red-400 hover:bg-slate-100 dark:hover:bg-slate-800 transition"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          ) : (
+                            <span className="text-[10px] font-semibold text-slate-400">👁️ View</span>
+                          )}
                         </td>
                       </tr>
                     );

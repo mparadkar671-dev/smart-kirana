@@ -1,5 +1,6 @@
 import { db } from '../db/db';
 import { cloudSyncService } from './cloudSyncService';
+import { assertCanWrite } from './tenantManager';
 import {
   Customer,
   KhataTransaction,
@@ -49,6 +50,7 @@ export class KhataService {
     customer: Customer;
     transaction: KhataTransaction;
   }> {
+    assertCanWrite('record khata payments');
     if (input.amount <= 0) {
       throw new Error('Payment amount must be greater than zero');
     }

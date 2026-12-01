@@ -141,30 +141,33 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ shopProfile, onDataCha
   const getDateRange = (): DateFilterRange | undefined => {
     if (datePreset === 'ALL') return undefined;
 
+    const toLocalDateStr = (d: Date) =>
+      `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+
     const now = new Date();
-    const todayStr = now.toISOString().split('T')[0];
+    const todayStr = toLocalDateStr(now);
 
     if (datePreset === 'TODAY') {
       return { startDate: todayStr, endDate: todayStr };
     }
     if (datePreset === 'YESTERDAY') {
-      const y = new Date(Date.now() - 86400000).toISOString().split('T')[0];
+      const y = toLocalDateStr(new Date(Date.now() - 86400000));
       return { startDate: y, endDate: y };
     }
     if (datePreset === 'THIS_WEEK') {
-      const w = new Date(Date.now() - 7 * 86400000).toISOString().split('T')[0];
+      const w = toLocalDateStr(new Date(Date.now() - 7 * 86400000));
       return { startDate: w, endDate: todayStr };
     }
     if (datePreset === 'THIS_MONTH') {
-      const m = new Date(now.getFullYear(), now.getMonth(), 1).toISOString().split('T')[0];
+      const m = toLocalDateStr(new Date(now.getFullYear(), now.getMonth(), 1));
       return { startDate: m, endDate: todayStr };
     }
     if (datePreset === 'THIS_QUARTER') {
-      const q = new Date(Date.now() - 90 * 86400000).toISOString().split('T')[0];
+      const q = toLocalDateStr(new Date(Date.now() - 90 * 86400000));
       return { startDate: q, endDate: todayStr };
     }
     if (datePreset === 'THIS_YEAR') {
-      const yr = new Date(now.getFullYear(), 0, 1).toISOString().split('T')[0];
+      const yr = toLocalDateStr(new Date(now.getFullYear(), 0, 1));
       return { startDate: yr, endDate: todayStr };
     }
     return undefined;
@@ -172,6 +175,22 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ shopProfile, onDataCha
 
   useEffect(() => {
     loadAllReports();
+  }, [datePreset, activeTab, viewMode, selectedLoanFilterId]);
+
+  // Dynamically refresh reports whenever local Dexie DB or multi-device WebSocket/REST sync updates data
+  useEffect(() => {
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+    const handleDbUpdated = () => {
+      if (debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => {
+        loadAllReports();
+      }, 250);
+    };
+    window.addEventListener('kirana-db-updated', handleDbUpdated);
+    return () => {
+      window.removeEventListener('kirana-db-updated', handleDbUpdated);
+      if (debounceTimer) clearTimeout(debounceTimer);
+    };
   }, [datePreset, activeTab, viewMode, selectedLoanFilterId]);
 
   const loadAllReports = async () => {
@@ -1926,6 +1945,18 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ shopProfile, onDataCha
                                 + Set Aside Today ({formatINR(acc.todayPrincipalToSetAside)})
                               </button>
                             )}
+                            <button
+                              type="button"
+                              data-testid={`delete-loan-btn-${acc.loanAccount.id}`}
+                              onClick={async () => {
+                                if (!window.confirm(`Delete loan account "${acc.loanAccount.name}"?`)) return;
+                                await LoanAccountService.delete(acc.loanAccount.id);
+                                await loadAllReports();
+                              }}
+                              className="px-2 py-0.5 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded text-[10px] font-semibold transition"
+                            >
+                              Delete Loan
+                            </button>
                           </div>
                         </td>
                       </tr>

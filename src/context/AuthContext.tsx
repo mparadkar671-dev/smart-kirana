@@ -20,6 +20,8 @@ interface AuthContextType {
   resetPassword: (email: string) => Promise<void>;
   resendConfirmationEmail: (email: string) => Promise<boolean>;
   hasPermission: (module: AppModule) => boolean;
+  isSpectator: boolean;
+  canEditData: boolean;
   clearAllLocalDataAndReset: () => Promise<void>;
 }
 
@@ -37,13 +39,22 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const refreshUserRole = async (u: User | null) => {
     if (!u) {
       setUserRole('OWNER');
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem('kirana_active_user_role', 'OWNER');
+      }
       return;
     }
     try {
       const role = await authService.getUserRole(u.id, u.email);
       setUserRole(role);
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem('kirana_active_user_role', role);
+      }
     } catch {
       setUserRole('OWNER');
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem('kirana_active_user_role', 'OWNER');
+      }
     }
   };
 
@@ -85,6 +96,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const continueAsGuest = () => {
     localStorage.setItem('kirana_guest_mode', 'true');
+    localStorage.setItem('kirana_active_user_role', 'OWNER');
     setIsOfflineGuest(true);
   };
 
@@ -118,6 +130,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setSession(null);
     setUserRole('OWNER');
     localStorage.removeItem('kirana_guest_mode');
+    localStorage.setItem('kirana_active_user_role', 'OWNER');
     setIsOfflineGuest(false);
   };
 
@@ -147,6 +160,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   };
 
+  const isSpectator = !isOfflineGuest && userRole === 'MANAGER';
+  const canEditData = isOfflineGuest || userRole === 'OWNER';
+
   return (
     <AuthContext.Provider
       value={{
@@ -163,6 +179,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         resetPassword,
         resendConfirmationEmail,
         hasPermission,
+        isSpectator,
+        canEditData,
         clearAllLocalDataAndReset: authService.clearAllLocalDataAndReset,
       }}
     >
@@ -188,6 +206,8 @@ export const useAuth = (): AuthContextType => {
       resetPassword: async () => {},
       resendConfirmationEmail: async () => true,
       hasPermission: () => true,
+      isSpectator: false,
+      canEditData: true,
       clearAllLocalDataAndReset: async () => {},
     };
   }

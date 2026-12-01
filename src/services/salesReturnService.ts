@@ -13,6 +13,7 @@ import {
 } from '../types';
 import { roundCurrency, roundQty, toPaise, toRupees } from '../utils/math';
 import { getActiveShopId, getActiveBusinessType } from '../utils/businessFirewall';
+import { assertCanWrite } from './tenantManager';
 
 export interface ReturnItemInput {
   saleItemId: string;
@@ -61,6 +62,7 @@ export class SalesReturnService {
    * 5. Updates invoice status (RETURNED if 100% returned)
    */
   static async executePartialReturn(params: PartialReturnParams): Promise<PartialReturnResult> {
+    assertCanWrite('process sales returns');
     if (!params.itemsToReturn || params.itemsToReturn.length === 0) {
       throw new Error('No items selected for return');
     }

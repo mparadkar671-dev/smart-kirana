@@ -26,7 +26,7 @@ export class WholesalerService {
     const targetShopId =
       shopId ||
       (typeof localStorage !== 'undefined'
-        ? localStorage.getItem('smart_kirana_shop_id') || 'current_shop'
+        ? localStorage.getItem('kirana_active_shop_id') || localStorage.getItem('smart_kirana_shop_id') || 'current_shop'
         : 'current_shop');
     const all = await db.wholesalers.toArray();
     return all.filter(
@@ -91,7 +91,7 @@ export class WholesalerService {
 
     const shopId =
       typeof localStorage !== 'undefined'
-        ? localStorage.getItem('smart_kirana_shop_id') || 'current_shop'
+        ? localStorage.getItem('kirana_active_shop_id') || localStorage.getItem('smart_kirana_shop_id') || 'current_shop'
         : 'current_shop';
     const id = `ws-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
     const now = new Date().toISOString();

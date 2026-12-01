@@ -175,7 +175,7 @@ describe('Hard Data, UI, Category & Sync Isolation: KIRANA_RETAIL vs HOMEMADE_FO
 
     // MUST show Kirana toolbar buttons and row action
     expect(screen.getByTestId('import-csv-sheet-btn')).toBeInTheDocument();
-    expect(screen.getByTestId('load-25-kirana-demo-btn')).toBeInTheDocument();
+    expect(screen.queryByTestId('load-25-kirana-demo-btn')).not.toBeInTheDocument();
     expect(screen.queryByTestId('load-homemade-food-menu-btn')).not.toBeInTheDocument();
     expect(screen.getByTestId(`stock-in-btn-${kiranaProd.id}`)).toHaveAttribute('title', '➕ + Restock (Purchase In)');
 

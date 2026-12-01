@@ -7,6 +7,7 @@ import { CustomerPassbookDrawer } from './CustomerPassbookDrawer';
 import { ReceiveJamaModal } from './ReceiveJamaModal';
 import { getActiveShopId, getActiveBusinessType } from '../../services/tenantManager';
 import { formatINR } from '../../utils/math';
+import { useAuth } from '../../context/AuthContext';
 import {
   BookOpen,
   Search,
@@ -36,6 +37,7 @@ export const KhataView: React.FC<KhataViewProps> = ({
   shopProfile,
   onRefresh,
 }) => {
+  const { canEditData } = useAuth();
   const [searchQuery, setSearchQuery] = useState('');
   const [agingFilter, setAgingFilter] = useState<AgingFilter>('ALL');
 
@@ -355,15 +357,17 @@ export const KhataView: React.FC<KhataViewProps> = ({
           </p>
         </div>
 
-        <button
-          type="button"
-          data-testid="add-customer-btn"
-          onClick={() => setIsAddCustomerModalOpen(true)}
-          className="px-4 py-2.5 bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-700 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-sm transition"
-        >
-          <UserPlus className="w-4 h-4" />
-          <span>+ Add Customer [N]</span>
-        </button>
+        {canEditData && (
+          <button
+            type="button"
+            data-testid="add-customer-btn"
+            onClick={() => setIsAddCustomerModalOpen(true)}
+            className="px-4 py-2.5 bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-700 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-sm transition"
+          >
+            <UserPlus className="w-4 h-4" />
+            <span>+ Add Customer [N]</span>
+          </button>
+        )}
       </div>
 
       {smsToast && (
@@ -659,28 +663,32 @@ export const KhataView: React.FC<KhataViewProps> = ({
                               <PhoneCall className="w-4 h-4" />
                             </button>
 
-                            {/* Receive Jama */}
-                            <button
-                              type="button"
-                              data-testid={`jama-btn-${cust.id}`}
-                              disabled={cust.current_udhari_balance <= 0}
-                              onClick={() => handleOpenJama(cust)}
-                              title="Receive Jama Settlement"
-                              className="p-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white disabled:opacity-30 transition"
-                            >
-                              <CheckCircle className="w-4 h-4" />
-                            </button>
+                            {canEditData && (
+                              <>
+                                {/* Receive Jama */}
+                                <button
+                                  type="button"
+                                  data-testid={`jama-btn-${cust.id}`}
+                                  disabled={cust.current_udhari_balance <= 0}
+                                  onClick={() => handleOpenJama(cust)}
+                                  title="Receive Jama Settlement"
+                                  className="p-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white disabled:opacity-30 transition"
+                                >
+                                  <CheckCircle className="w-4 h-4" />
+                                </button>
 
-                            {/* Delete Customer */}
-                            <button
-                              type="button"
-                              data-testid={`delete-cust-${cust.id}`}
-                              onClick={() => handleDeleteSingleCustomer(cust)}
-                              title="Delete Customer"
-                              className="p-1.5 rounded-lg text-slate-400 hover:text-red-700 dark:hover:text-red-400 hover:bg-slate-100 dark:hover:bg-slate-800 transition"
-                            >
-                              <Trash2 className="w-4 h-4" />
-                            </button>
+                                {/* Delete Customer */}
+                                <button
+                                  type="button"
+                                  data-testid={`delete-cust-${cust.id}`}
+                                  onClick={() => handleDeleteSingleCustomer(cust)}
+                                  title="Delete Customer"
+                                  className="p-1.5 rounded-lg text-slate-400 hover:text-red-700 dark:hover:text-red-400 hover:bg-slate-100 dark:hover:bg-slate-800 transition"
+                                >
+                                  <Trash2 className="w-4 h-4" />
+                                </button>
+                              </>
+                            )}
                           </div>
                         </td>
                       </tr>

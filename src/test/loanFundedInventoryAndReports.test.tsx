@@ -283,4 +283,164 @@ describe('Loan-Funded Stock Purchase, Sales, P&L & Daily Money Set-Aside Suite',
     expect(screen.getByTestId('loan-today-sales-revenue').textContent).toContain('390.00');
     expect(screen.getByTestId('loan-today-net-profit').textContent).toContain('60.00');
   });
+
+  it('4. FIFO Inventory Lots: Existing own-capital stock is NOT mixed into loan stock and sells FIRST before loan stock', async () => {
+    const loan = await LoanAccountService.create({
+      name: 'Laghu Udyog Loan',
+      lender_name: 'SBI',
+      principal_amount: 30000,
+    });
+
+    // Product already has 14 kg of OWN_CAPITAL shelf stock at ₹8/kg
+    const prod = await InventoryService.createProduct({
+      name: 'Dandi Salt 1kg',
+      short_code: 'DS1',
+      category: 'Spices & Masalas',
+      unit_type: 'KG_LOOSE',
+      purchase_price: 8,
+      selling_price: 15,
+      mrp: 16,
+      current_stock: 14,
+      low_stock_threshold: 2,
+      is_quick_tap: true,
+    });
+
+    // Restock +20 kg funded by Loan at ₹11/kg
+    const restockRes = await InventoryService.restock({
+      productId: prod.id,
+      qty: 20,
+      unitCost: 11,
+      loanAccountId: loan.id,
+      reasonType: 'PURCHASE_IN',
+    });
+    expect(restockRes.product.current_stock).toBe(34);
+
+    // Report BEFORE any sale: remaining loan stock MUST be 20 (NOT 34!)
+    const reportBefore = await LoanAccountService.getLoanFundedInventoryReport({ loanAccountId: loan.id });
+    expect(reportBefore.productRows).toHaveLength(1);
+    expect(reportBefore.productRows[0].purchasedQtyFromLoan).toBe(20);
+    expect(reportBefore.productRows[0].currentStock).toBe(20);
+    expect(reportBefore.totals.totalSalesRevenue).toBe(0);
+
+    // Sell 10 kg -> comes 100% from existing 14 kg OWN_CAPITAL stock -> Loan Sales MUST remain ₹0
+    await BillingService.executeCheckout({
+      customerId: WALK_IN_CUSTOMER_ID,
+      items: [
+        {
+          product: restockRes.product,
+          qty: 10,
+          unit_selling_price: 15,
+          unit_purchase_cost: 11,
+          line_total: 150,
+        },
+      ],
+      subtotalAmount: 150,
+      discountRoundoff: 0,
+      paymentMode: 'CASH',
+      amountPaidNow: 150,
+      udhariAdded: 0,
+    });
+
+    const reportAfterOwnSale = await LoanAccountService.getLoanFundedInventoryReport({ loanAccountId: loan.id });
+    expect(reportAfterOwnSale.productRows[0].currentStock).toBe(20);
+    expect(reportAfterOwnSale.totals.totalSalesRevenue).toBe(0);
+    expect(reportAfterOwnSale.totals.todayTotalPrincipalToSeparate).toBe(0);
+
+    // Sell 6 kg -> clears remaining 4 kg OWN_CAPITAL + takes 2 kg from LOAN lot!
+    const refreshedProd = (await db.products.get(prod.id))!;
+    await BillingService.executeCheckout({
+      customerId: WALK_IN_CUSTOMER_ID,
+      items: [
+        {
+          product: refreshedProd,
+          qty: 6,
+          unit_selling_price: 15,
+          unit_purchase_cost: 11,
+          line_total: 90,
+        },
+      ],
+      subtotalAmount: 90,
+      discountRoundoff: 0,
+      paymentMode: 'CASH',
+      amountPaidNow: 90,
+      udhariAdded: 0,
+    });
+
+    const reportAfterSplitSale = await LoanAccountService.getLoanFundedInventoryReport({ loanAccountId: loan.id });
+    expect(reportAfterSplitSale.productRows[0].currentStock).toBe(18); // 20 - 2
+    expect(reportAfterSplitSale.productRows[0].totalQtySold).toBe(2);
+    expect(reportAfterSplitSale.totals.totalSalesRevenue).toBe(30); // 2 * 15
+    expect(reportAfterSplitSale.totals.totalPrincipalRecoveredFromSales).toBe(22); // 2 * 11
+    expect(reportAfterSplitSale.totals.totalNetProfit).toBe(8);
+    expect(reportAfterSplitSale.totals.todayTotalPrincipalToSeparate).toBe(22);
+    expect(reportAfterSplitSale.totals.todayTotalRevenueFromLoanStock).toBe(30);
+  });
+
+  it('5. Multi-device WebSocket handleRealtimePayload syncs loan_accounts, inventory_lots, and sale_item_lot_allocations into Dexie', async () => {
+    const { cloudSyncService } = await import('../services/cloudSyncService');
+    const nowIso = new Date().toISOString();
+
+    await cloudSyncService.handleRealtimePayload({
+      table: 'loan_accounts',
+      eventType: 'INSERT',
+      new: {
+        id: 'loan-ws-1',
+        shop_id: 'current_shop',
+        name: 'Mudra Sync Loan',
+        lender_name: 'Bank of Baroda',
+        principal_amount: 50000,
+        amount_repaid: 0,
+        status: 'ACTIVE',
+        created_at: nowIso,
+      },
+    });
+
+    await cloudSyncService.handleRealtimePayload({
+      table: 'inventory_lots',
+      eventType: 'INSERT',
+      new: {
+        id: 'lot-ws-1',
+        shop_id: 'current_shop',
+        product_id: 'prod-ws-1',
+        funding_source: 'LOAN',
+        loan_account_id: 'loan-ws-1',
+        initial_qty: 10,
+        remaining_qty: 8,
+        unit_cost: 100,
+        created_at: nowIso,
+      },
+    });
+
+    await cloudSyncService.handleRealtimePayload({
+      table: 'sale_item_lot_allocations',
+      eventType: 'INSERT',
+      new: {
+        id: 'alloc-ws-1',
+        shop_id: 'current_shop',
+        sale_item_id: 'si-ws-1',
+        invoice_id: 'inv-ws-1',
+        product_id: 'prod-ws-1',
+        lot_id: 'lot-ws-1',
+        funding_source: 'LOAN',
+        loan_account_id: 'loan-ws-1',
+        qty_allocated: 2,
+        unit_cost: 100,
+        unit_selling_price: 125,
+        revenue_amount: 250,
+        cogs_amount: 200,
+        created_at: nowIso,
+      },
+    });
+
+    const syncedLoan = await db.loan_accounts.get('loan-ws-1');
+    const syncedLot = await db.inventory_lots.get('lot-ws-1');
+    const syncedAlloc = await db.sale_item_lot_allocations.get('alloc-ws-1');
+
+    expect(syncedLoan?.name).toBe('Mudra Sync Loan');
+    expect(syncedLoan?.is_active).toBe(true);
+    expect(syncedLot?.remaining_qty).toBe(8);
+    expect(syncedLot?.loan_account_id).toBe('loan-ws-1');
+    expect(syncedAlloc?.revenue_amount).toBe(250);
+    expect(syncedAlloc?.cogs_amount).toBe(200);
+  });
 });

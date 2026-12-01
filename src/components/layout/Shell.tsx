@@ -19,6 +19,8 @@ import {
   CheckCircle2,
   Users,
   Bell,
+  Upload,
+  Download,
 } from 'lucide-react';
 import { ShopProfile, UserRole, BusinessType } from '../../types';
 import { useTheme } from '../../context/ThemeContext';
@@ -45,7 +47,7 @@ export const Shell: React.FC<ShellProps> = ({
   children,
 }) => {
   const { theme, toggleTheme } = useTheme();
-  const { user, userRole, isAuthenticated, isOfflineGuest, signOut } = useAuth();
+  const { user, userRole, isAuthenticated, isOfflineGuest, isSpectator, canEditData, signOut } = useAuth();
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
   const [isNotificationOpen, setIsNotificationOpen] = useState(false);
   const [isShortcutsModalOpen, setIsShortcutsModalOpen] = useState(false);
@@ -91,13 +93,40 @@ export const Shell: React.FC<ShellProps> = ({
   }, []);
 
   const handleManualSync = async () => {
-    if (syncStatus.isSyncing) return;
-    setSyncToast('Syncing with Supabase...');
+    if (!canEditData) {
+      setSyncToast('Spectator Mode: Only Store Owner can push changes to Supabase Cloud.');
+      setTimeout(() => setSyncToast(null), 3000);
+      return;
+    }
+    if (syncStatus.isSyncing) {
+      cloudSyncService.resetSyncingState();
+      setSyncToast('Sync reset to 100% local mode.');
+      setTimeout(() => setSyncToast(null), 2500);
+      return;
+    }
+    setSyncToast('Pushing all local tables to Supabase Cloud...');
     const res = await cloudSyncService.syncAllToCloud();
     if (res.success) {
-      setSyncToast(`Synced ${res.pushedCount} records to cloud!`);
+      setSyncToast(`Pushed ${res.pushedCount} records to Supabase Cloud!`);
     } else {
-      setSyncToast(`Sync completed with notice: ${res.errors[0] || 'Check logs'}`);
+      setSyncToast(`Push completed with notice: ${res.errors[0] || 'Check logs'}`);
+    }
+    setTimeout(() => setSyncToast(null), 3000);
+  };
+
+  const handleManualPull = async () => {
+    if (syncStatus.isSyncing) {
+      cloudSyncService.resetSyncingState();
+      setSyncToast('Sync reset to 100% local mode.');
+      setTimeout(() => setSyncToast(null), 2500);
+      return;
+    }
+    setSyncToast('Pulling cloud records into local device...');
+    const res = await cloudSyncService.pullAllFromCloud({ fullPull: true });
+    if (res.success) {
+      setSyncToast(`Pulled ${res.pulledCount} records from Supabase into device!`);
+    } else {
+      setSyncToast(`Pull completed with notice: ${res.errors[0] || 'Check logs'}`);
     }
     setTimeout(() => setSyncToast(null), 3000);
   };
@@ -135,23 +164,41 @@ export const Shell: React.FC<ShellProps> = ({
                   {shopName}
                 </h1>
                 <div className="flex items-center gap-1.5 text-xs font-medium">
-                  {syncStatus.isSyncing ? (
+                  {syncStatus.activeAction === 'PUSH' ? (
                     <button
                       onClick={handleManualSync}
-                      title="Syncing across devices..."
-                      className="flex items-center gap-1 text-blue-400 hover:underline"
+                      title="Push in progress... Click to reset"
+                      className="flex items-center gap-1 text-emerald-400 hover:underline cursor-pointer"
                     >
                       <RefreshCw className="w-2.5 h-2.5 animate-spin" />
-                      <span>Syncing...</span>
+                      <span>Pushing... (Reset)</span>
+                    </button>
+                  ) : syncStatus.activeAction === 'PULL' ? (
+                    <button
+                      onClick={handleManualPull}
+                      title="Pull in progress... Click to reset"
+                      className="flex items-center gap-1 text-blue-400 hover:underline cursor-pointer"
+                    >
+                      <RefreshCw className="w-2.5 h-2.5 animate-spin" />
+                      <span>Pulling... (Reset)</span>
+                    </button>
+                  ) : syncStatus.isSyncing ? (
+                    <button
+                      onClick={handleManualSync}
+                      title="Sync in progress... Click to reset/cancel"
+                      className="flex items-center gap-1 text-blue-400 hover:underline cursor-pointer"
+                    >
+                      <RefreshCw className="w-2.5 h-2.5 animate-spin" />
+                      <span>Syncing... (Reset)</span>
                     </button>
                   ) : isOnline ? (
                     <button
                       onClick={handleManualSync}
-                      title="Click to sync bidirectional now"
+                      title="Manual Sync Only: 100% local speed, 0 background egress. Click to push."
                       className="flex items-center gap-1 text-emerald-400 hover:underline cursor-pointer"
                     >
-                      <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
-                      <span>Live Multi-Device Sync</span>
+                      <span className="w-2 h-2 rounded-full bg-emerald-500"></span>
+                      <span>Manual Sync Only</span>
                     </button>
                   ) : (
                     <span className="flex items-center gap-1 text-amber-400">
@@ -220,23 +267,42 @@ export const Shell: React.FC<ShellProps> = ({
                 </button>
               </div>
 
-              {/* Cloud Sync Quick Button */}
-              <button
-                type="button"
-                onClick={handleManualSync}
-                disabled={syncStatus.isSyncing}
-                className="w-full py-1 px-2 rounded-lg bg-slate-900/60 hover:bg-slate-900 text-[10px] text-slate-300 hover:text-white border border-slate-700/50 flex items-center justify-between transition disabled:opacity-50"
-              >
-                <div className="flex items-center gap-1.5">
-                  <RefreshCw className={`w-3 h-3 ${syncStatus.isSyncing ? 'animate-spin text-blue-400' : 'text-emerald-400'}`} />
-                  <span>{syncStatus.isSyncing ? 'Syncing...' : 'Sync to Supabase'}</span>
+              {/* Cloud Manual Push & Pull Buttons */}
+              <div className="space-y-1.5 pt-0.5">
+                <div className={`grid ${canEditData ? 'grid-cols-2' : 'grid-cols-1'} gap-1.5`}>
+                  {canEditData && (
+                    <button
+                      type="button"
+                      onClick={handleManualSync}
+                      disabled={syncStatus.isSyncing}
+                      title={syncStatus.activeAction === 'PUSH' ? 'Pushing tables to Cloud...' : 'Push all local tables to Supabase Cloud'}
+                      className="py-1 px-2 rounded-lg bg-emerald-950/50 hover:bg-emerald-900/70 text-[10px] text-emerald-300 hover:text-white border border-emerald-700/60 flex items-center justify-center gap-1 transition disabled:opacity-50"
+                    >
+                      <Upload className={`w-3 h-3 text-emerald-400 shrink-0 ${syncStatus.activeAction === 'PUSH' ? 'animate-bounce' : ''}`} />
+                      <span className="truncate font-semibold">{syncStatus.activeAction === 'PUSH' ? 'Pushing...' : 'Push Cloud'}</span>
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={handleManualPull}
+                    disabled={syncStatus.isSyncing}
+                    title={syncStatus.activeAction === 'PULL' ? 'Pulling records from Cloud...' : 'Pull latest cloud records into this device'}
+                    className="py-1 px-2 rounded-lg bg-blue-950/50 hover:bg-blue-900/70 text-[10px] text-blue-300 hover:text-white border border-blue-700/60 flex items-center justify-center gap-1 transition disabled:opacity-50"
+                  >
+                    <Download className={`w-3 h-3 text-blue-400 shrink-0 ${syncStatus.activeAction === 'PULL' ? 'animate-bounce' : ''}`} />
+                    <span className="truncate font-semibold">{syncStatus.activeAction === 'PULL' ? 'Pulling...' : 'Pull Cloud'}</span>
+                  </button>
                 </div>
-                <span className="text-[9px] text-slate-400 font-mono">
-                  {syncStatus.lastSyncedAt
-                    ? new Date(syncStatus.lastSyncedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-                    : '1-click'}
-                </span>
-              </button>
+                <div className="flex items-center justify-between text-[9px] text-slate-400 px-1 font-mono">
+                  <span>{isSpectator ? 'Spectator (Pull Only)' : 'Manual • 12h Auto'}</span>
+                  <span>
+                    {syncStatus.lastSyncedAt
+                      ? new Date(syncStatus.lastSyncedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+                      : 'On-demand'}
+                  </span>
+                </div>
+              </div>
             </div>
           ) : isOfflineGuest ? (
             <div className="p-2.5 bg-slate-800/80 rounded-xl border border-amber-500/30 flex items-center justify-between">
@@ -363,7 +429,7 @@ export const Shell: React.FC<ShellProps> = ({
             <h1 className="font-bold text-xs truncate max-w-[150px] sm:max-w-xs">{shopName}</h1>
             <div className="flex items-center gap-1.5 text-[10px] text-emerald-400 font-medium">
               {isOnline ? <Wifi className="w-2.5 h-2.5" /> : <WifiOff className="w-2.5 h-2.5 text-amber-400" />}
-              <span>{isOnline ? 'Online' : 'Offline'}</span>
+              <span>{isOnline ? 'Manual Sync Only' : 'Offline'}</span>
               {isAuthenticated && (
                 <span className={`text-[8px] px-1 rounded border ${roleBadgeMap[userRole]?.color || ''}`}>
                   {userRole}
@@ -387,14 +453,26 @@ export const Shell: React.FC<ShellProps> = ({
             )}
           </button>
 
-          {/* Quick sync button */}
+          {/* Mobile Push Button (Owner only) */}
+          {canEditData && (
+            <button
+              onClick={handleManualSync}
+              disabled={syncStatus.isSyncing}
+              title={syncStatus.activeAction === 'PUSH' ? 'Pushing tables to Cloud...' : 'Push to Supabase Cloud'}
+              className="p-2 rounded-lg text-emerald-400 hover:text-white hover:bg-slate-800 transition disabled:opacity-50"
+            >
+              <Upload className={`w-4 h-4 ${syncStatus.activeAction === 'PUSH' ? 'animate-bounce' : ''}`} />
+            </button>
+          )}
+
+          {/* Mobile Pull Button */}
           <button
-            onClick={handleManualSync}
+            onClick={handleManualPull}
             disabled={syncStatus.isSyncing}
-            title="Sync Cloud"
-            className="p-2 rounded-lg text-slate-300 hover:text-white hover:bg-slate-800 transition"
+            title={syncStatus.activeAction === 'PULL' ? 'Pulling records from Cloud...' : 'Pull from Supabase Cloud'}
+            className="p-2 rounded-lg text-blue-400 hover:text-white hover:bg-slate-800 transition disabled:opacity-50"
           >
-            <RefreshCw className={`w-4 h-4 ${syncStatus.isSyncing ? 'animate-spin text-blue-400' : 'text-emerald-400'}`} />
+            <Download className={`w-4 h-4 ${syncStatus.activeAction === 'PULL' ? 'animate-bounce' : ''}`} />
           </button>
 
           {/* Mobile Theme Toggle */}
@@ -429,6 +507,16 @@ export const Shell: React.FC<ShellProps> = ({
 
       {/* Main View Port Container */}
       <main className="flex-1 flex flex-col min-w-0 overflow-y-auto pb-20 lg:pb-0 h-[calc(100vh-56px)] lg:h-screen bg-slate-100 dark:bg-slate-950 transition-colors">
+        {isSpectator && (
+          <div
+            data-testid="spectator-readonly-banner"
+            className="bg-amber-500/15 border-b border-amber-500/30 text-amber-800 dark:text-amber-300 px-4 py-2 text-xs font-semibold flex items-center justify-between gap-2 shrink-0"
+          >
+            <span>
+              👁️ Supervisor Spectator Mode (Read-Only) — You can view all data, bills, stock, khata &amp; reports, and Pull Cloud updates. Only the Store Owner can add, edit, or delete records.
+            </span>
+          </div>
+        )}
         {children}
       </main>
 

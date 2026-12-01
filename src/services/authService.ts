@@ -526,13 +526,14 @@ export const authService = {
           });
         }
 
-        // Bind real-time WebSocket broadcasting to canonicalShopId
-        cloudSyncService.subscribeToRealtimeStoreSync(canonicalShopId);
-
-        // Instant bidirectional synchronization on login
-        cloudSyncService.syncBidirectionalNow().catch((err) => {
-          console.warn('Initial syncBidirectionalNow on login skipped/failed:', err);
-        });
+        // In AUTO mode, bind real-time WebSocket and run bidirectional sync on login.
+        // In MANUAL mode, the app stays strictly offline-first until user manually pushes or pulls.
+        if (cloudSyncService.getSyncMode() === 'AUTO') {
+          cloudSyncService.subscribeToRealtimeStoreSync(canonicalShopId);
+          cloudSyncService.syncBidirectionalNow().catch((err) => {
+            console.warn('Initial syncBidirectionalNow on login skipped/failed:', err);
+          });
+        }
       } catch (err) {
         console.warn('syncCanonicalSession failed to reach cloud:', err);
       }

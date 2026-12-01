@@ -96,8 +96,6 @@ describe('CSV Catalog Import & Supabase Cloud Sync Integrity', () => {
     expect(sanitized).not.toHaveProperty('marathi_name');
     expect(sanitized).not.toHaveProperty('search_keywords');
     expect(sanitized).not.toHaveProperty('raw_material_cost');
-    expect(sanitized).not.toHaveProperty('loan_account_id');
-    expect(sanitized).not.toHaveProperty('is_loan_funded');
 
     // Allowed columns must be present and correctly typed
     expect(sanitized.id).toBe('prod-test-999');
@@ -105,6 +103,8 @@ describe('CSV Catalog Import & Supabase Cloud Sync Integrity', () => {
     expect(sanitized.name).toBe('तूर डाळ (Toor Dal)');
     expect(sanitized.unit_type).toBe('KG_LOOSE');
     expect(sanitized.user_id).toBe('user-abc');
+    expect(sanitized.loan_account_id).toBe('loan-123');
+    expect(sanitized.is_loan_funded).toBe(true);
   });
 
   it('4. normalizeUnitForSupabase safely maps all unit variations into valid unit_type_enum', () => {

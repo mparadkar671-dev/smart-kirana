@@ -88,6 +88,42 @@ export interface LoanAccount {
   updated_at?: string;
 }
 
+export type LotFundingSource = 'OWN_CAPITAL' | 'LOAN';
+
+export interface InventoryLot {
+  id: string; // UUID / deterministic lot PK
+  shop_id?: string;
+  business_type?: BusinessType;
+  product_id: string;
+  funding_source: LotFundingSource;
+  loan_account_id?: string | null;
+  initial_qty: number;
+  remaining_qty: number;
+  unit_cost: number;
+  supplier_name?: string | null;
+  reference_log_id?: string | null;
+  created_at: string;
+  updated_at?: string;
+}
+
+export interface SaleItemLotAllocation {
+  id: string;
+  shop_id?: string;
+  business_type?: BusinessType;
+  sale_item_id: string;
+  invoice_id: string;
+  product_id: string;
+  lot_id: string;
+  funding_source: LotFundingSource;
+  loan_account_id?: string | null;
+  qty_allocated: number;
+  unit_cost: number;
+  unit_selling_price: number;
+  revenue_amount: number;
+  cogs_amount: number;
+  created_at: string;
+}
+
 export interface Wholesaler {
   id: string; // UUID PK (e.g. "ws-1730000000-xyz")
   shop_id?: string; // Multi-tenant Shop ID (indexed)
@@ -126,6 +162,7 @@ export interface InventoryLog {
   unit_cost_at_time: number; // Numeric 10,2
   reference_id?: string | null; // UUID FK (e.g. invoice_id or expense_id)
   loan_account_id?: string | null; // UUID FK if purchased using a specific Loan Account
+  is_loan_funded?: boolean;
   notes: string;
   created_at: string; // ISO Timestamp
 }

@@ -88,7 +88,11 @@ export interface LoanInventoryReportData {
 export class LoanAccountService {
   static getActiveShopId(): string {
     if (typeof localStorage !== 'undefined') {
-      return localStorage.getItem('smart_kirana_shop_id') || 'current_shop';
+      return (
+        localStorage.getItem('kirana_active_shop_id') ||
+        localStorage.getItem('smart_kirana_shop_id') ||
+        'current_shop'
+      );
     }
     return 'current_shop';
   }
@@ -233,22 +237,26 @@ export class LoanAccountService {
     startDate?: string;
     endDate?: string;
   }): Promise<LoanInventoryReportData> {
-    const [allLoans, allProducts, allLogs, allInvoices, allSaleItems] = await Promise.all([
+    const [allLoans, allProducts, allLogs, allInvoices, allSaleItems, allLots, allLotAllocations] = await Promise.all([
       this.getAll(),
       db.products.toArray(),
       db.inventory_logs.toArray(),
       db.sales_invoices.toArray(),
       db.sale_items.toArray(),
+      db.inventory_lots.toArray(),
+      db.sale_item_lot_allocations.toArray(),
     ]);
 
     const loanMap = new Map<string, LoanAccount>(allLoans.map((l) => [l.id, l]));
-    const todayPrefix = new Date().toISOString().split('T')[0];
+    const toLocalDateStr = (d: Date) =>
+      `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    const todayLocalStr = toLocalDateStr(new Date());
 
     const isDateInRange = (isoDate: string): boolean => {
       if (!params?.startDate && !params?.endDate) return true;
       const t = new Date(isoDate).getTime();
-      const start = params.startDate ? new Date(params.startDate).setHours(0, 0, 0, 0) : 0;
-      const end = params.endDate ? new Date(params.endDate).setHours(23, 59, 59, 999) : Infinity;
+      const start = params.startDate ? new Date(`${params.startDate}T00:00:00`).getTime() : 0;
+      const end = params.endDate ? new Date(`${params.endDate}T23:59:59.999`).getTime() : Infinity;
       return t >= start && t <= end;
     };
 
@@ -257,7 +265,7 @@ export class LoanAccountService {
       completedInvoices.map((inv) => [inv.id, inv])
     );
 
-    // Determine which products are loan-funded (either via product.loan_account_id OR via PURCHASE_IN inventory_logs with loan_account_id)
+    // Determine which products are loan-funded (via product.loan_account_id, PURCHASE_IN logs, or LOAN inventory_lots)
     const productLoanMap = new Map<string, string>();
     for (const p of allProducts) {
       if (p.loan_account_id) {
@@ -269,6 +277,13 @@ export class LoanAccountService {
         productLoanMap.set(log.product_id, log.loan_account_id);
       }
     }
+    for (const lot of allLots) {
+      if (lot.funding_source === 'LOAN' && lot.loan_account_id) {
+        productLoanMap.set(lot.product_id, lot.loan_account_id);
+      }
+    }
+
+    const productMap = new Map<string, Product>(allProducts.map((p) => [p.id, p]));
 
     // Filter by selected loanAccountId if requested
     const targetLoanFilter =
@@ -280,7 +295,7 @@ export class LoanAccountService {
       if (log.reason_type !== 'PURCHASE_IN' || log.change_qty <= 0) continue;
       if (!isDateInRange(log.created_at)) continue;
 
-      const prod = allProducts.find((p) => p.id === log.product_id);
+      const prod = productMap.get(log.product_id);
       const effectiveLoanId = log.loan_account_id || prod?.loan_account_id || null;
       if (!effectiveLoanId) continue;
       if (targetLoanFilter && effectiveLoanId !== targetLoanFilter) continue;
@@ -310,17 +325,56 @@ export class LoanAccountService {
       }
     >();
 
+    const allocatedSaleItemIds = new Set(allLotAllocations.map((a) => a.sale_item_id));
+
+    // 1. Exact FIFO Lot Allocations (strictly counts ONLY loan-funded lot units sold)
+    for (const alloc of allLotAllocations) {
+      if (alloc.funding_source !== 'LOAN' || !alloc.loan_account_id) continue;
+      if (targetLoanFilter && alloc.loan_account_id !== targetLoanFilter) continue;
+
+      const inv = completedInvoiceMap.get(alloc.invoice_id);
+      if (!inv) continue;
+
+      const isToday = toLocalDateStr(new Date(inv.created_at)) === todayLocalStr;
+      const inRange = isDateInRange(inv.created_at);
+      if (!inRange && !isToday) continue;
+
+      const prev = salesAggByProduct.get(alloc.product_id) || {
+        qtySold: 0,
+        revenue: 0,
+        cogs: 0,
+        todayQty: 0,
+        todayRevenue: 0,
+        todayCogs: 0,
+      };
+
+      if (inRange) {
+        prev.qtySold = roundQty(prev.qtySold + alloc.qty_allocated);
+        prev.revenue = roundCurrency(prev.revenue + alloc.revenue_amount);
+        prev.cogs = roundCurrency(prev.cogs + alloc.cogs_amount);
+      }
+      if (isToday) {
+        prev.todayQty = roundQty(prev.todayQty + alloc.qty_allocated);
+        prev.todayRevenue = roundCurrency(prev.todayRevenue + alloc.revenue_amount);
+        prev.todayCogs = roundCurrency(prev.todayCogs + alloc.cogs_amount);
+      }
+
+      salesAggByProduct.set(alloc.product_id, prev);
+    }
+
+    // 2. Legacy fallback for sale_items recorded before inventory_lots existed
     for (const item of allSaleItems) {
+      if (allocatedSaleItemIds.has(item.id)) continue;
       const inv = completedInvoiceMap.get(item.invoice_id);
       if (!inv) continue;
 
-      const prod = allProducts.find((p) => p.id === item.product_id);
+      const prod = productMap.get(item.product_id);
       const effectiveLoanId =
         item.loan_account_id || prod?.loan_account_id || productLoanMap.get(item.product_id) || null;
       if (!effectiveLoanId) continue;
       if (targetLoanFilter && effectiveLoanId !== targetLoanFilter) continue;
 
-      const isToday = inv.created_at.startsWith(todayPrefix);
+      const isToday = toLocalDateStr(new Date(inv.created_at)) === todayLocalStr;
       const inRange = isDateInRange(inv.created_at);
       if (!inRange && !isToday) continue;
 
@@ -348,6 +402,16 @@ export class LoanAccountService {
       salesAggByProduct.set(item.product_id, prev);
     }
 
+    // Group active LOAN lots per product so remaining stock reflects ONLY loan-funded stock (never own-capital shelf stock)
+    const loanLotsByProduct = new Map<string, typeof allLots>();
+    for (const lot of allLots) {
+      if (lot.funding_source !== 'LOAN' || !lot.loan_account_id) continue;
+      if (targetLoanFilter && lot.loan_account_id !== targetLoanFilter) continue;
+      const list = loanLotsByProduct.get(lot.product_id) || [];
+      list.push(lot);
+      loanLotsByProduct.set(lot.product_id, list);
+    }
+
     // Build Product Performance Rows
     const productRows: LoanProductPerformanceRow[] = [];
     for (const prod of allProducts) {
@@ -370,6 +434,30 @@ export class LoanAccountService {
         todayCogs: 0,
       };
 
+      const prodLoanLots = loanLotsByProduct.get(prod.id) || [];
+      const hasLoanLots = prodLoanLots.length > 0;
+      const purchasedQtyFromLoan = hasLoanLots
+        ? roundQty(
+            prodLoanLots
+              .filter((l) => isDateInRange(l.created_at))
+              .reduce((s, l) => s + Math.max(0, Number(l.initial_qty) || 0), 0)
+          )
+        : purch.qty;
+      const totalPurchaseCostFromLoan = hasLoanLots
+        ? roundCurrency(
+            prodLoanLots
+              .filter((l) => isDateInRange(l.created_at))
+              .reduce((s, l) => s + Math.max(0, Number(l.initial_qty) || 0) * Number(l.unit_cost || 0), 0)
+          )
+        : purch.totalCost;
+      const remainingLoanQty = hasLoanLots
+        ? roundQty(prodLoanLots.reduce((s, l) => s + Math.max(0, Number(l.remaining_qty) || 0), 0))
+        : prod.current_stock;
+      const remainingLoanCost = hasLoanLots
+        ? roundCurrency(prodLoanLots.reduce((s, l) => s + Math.max(0, Number(l.remaining_qty) || 0) * Number(l.unit_cost || 0), 0))
+        : roundCurrency(prod.current_stock * prod.purchase_price);
+      const remainingLoanRetail = roundCurrency(remainingLoanQty * prod.selling_price);
+
       const netProfit = roundCurrency(sales.revenue - sales.cogs);
       const marginPct = sales.revenue > 0 ? Math.round((netProfit / sales.revenue) * 1000) / 10 : 0;
       const todayProfit = roundCurrency(sales.todayRevenue - sales.todayCogs);
@@ -382,11 +470,11 @@ export class LoanAccountService {
         loanAccountId: loanId,
         loanAccountName: loanAcc?.name || 'Loan Account',
         lenderName: loanAcc?.lender_name || 'Lender',
-        purchasedQtyFromLoan: purch.qty,
-        totalPurchaseCostFromLoan: purch.totalCost,
-        currentStock: prod.current_stock,
-        currentStockCostValuation: roundCurrency(prod.current_stock * prod.purchase_price),
-        currentStockRetailValuation: roundCurrency(prod.current_stock * prod.selling_price),
+        purchasedQtyFromLoan,
+        totalPurchaseCostFromLoan,
+        currentStock: remainingLoanQty,
+        currentStockCostValuation: remainingLoanCost,
+        currentStockRetailValuation: remainingLoanRetail,
         totalQtySold: sales.qtySold,
         totalSalesRevenue: sales.revenue,
         totalSalesCogs: sales.cogs,

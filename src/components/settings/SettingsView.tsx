@@ -34,7 +34,6 @@ import {
   Wifi,
   Volume2,
   VolumeX,
-  Sparkles,
   RefreshCw,
   Users,
   ShieldCheck,
@@ -48,7 +47,6 @@ import {
   ShieldAlert,
   ChevronDown,
   KeyRound,
-  FlaskConical,
 } from 'lucide-react';
 import { generateInviteCode } from '../../db/db';
 
@@ -57,7 +55,7 @@ interface SettingsViewProps {
 }
 
 export const SettingsView: React.FC<SettingsViewProps> = ({ onDataReset }) => {
-  const { user, userRole, hasPermission } = useAuth();
+  const { user, userRole, hasPermission, canEditData } = useAuth();
   const [profile, setProfile] = useState<ShopProfile | null>(null);
   const [isSaving, setIsSaving] = useState(false);
   const [saveSuccess, setSaveSuccess] = useState(false);
@@ -72,6 +70,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onDataReset }) => {
   // Cloud Sync live status
   const [cloudStatus, setCloudStatus] = useState<CloudSyncStatus>(() => cloudSyncService.getStatus());
   const [isSyncingCloud, setIsSyncingCloud] = useState(false);
+  const [pendingOutboxCount, setPendingOutboxCount] = useState<number>(0);
   const [storeUsers, setStoreUsers] = useState<StoreUser[]>([]);
   const [copiedCode, setCopiedCode] = useState(false);
   const [realSalesCount, setRealSalesCount] = useState(0);
@@ -85,13 +84,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onDataReset }) => {
   // Security & Danger Vault State (Iteration 6)
   const [isDangerVaultOpen, setIsDangerVaultOpen] = useState(false);
   const [pendingDangerAction, setPendingDangerAction] = useState<
-    'CLEAR_TRANSACTIONS' | 'WIPE_ACTIVE_BUSINESS' | 'WIPE_EMPTY' | 'RESET_DEMO' | null
+    'CLEAR_TRANSACTIONS' | 'WIPE_ACTIVE_BUSINESS' | 'WIPE_EMPTY' | null
   >(null);
   const [dangerPin, setDangerPin] = useState('');
   const [dangerConfirmText, setDangerConfirmText] = useState('');
   const [isExecutingDangerAction, setIsExecutingDangerAction] = useState(false);
   const [dangerError, setDangerError] = useState<string | null>(null);
-  const [showDemoTools, setShowDemoTools] = useState(false);
   const [showAdvancedCloud, setShowAdvancedCloud] = useState(false);
 
   // v4.0.0 Security PIN & Audit Trail
@@ -222,9 +220,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onDataReset }) => {
     });
     refreshStaffList();
     refreshRealSalesCount();
+    cloudSyncService.getQueuedCount().then((cnt) => setPendingOutboxCount(cnt)).catch(() => {});
 
     const unsubscribe = cloudSyncService.subscribe((s) => {
       setCloudStatus(s);
+      cloudSyncService.getQueuedCount().then((cnt) => setPendingOutboxCount(cnt)).catch(() => {});
     });
 
     return () => {
@@ -260,10 +260,23 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onDataReset }) => {
     }
   };
 
+  const handleSetSyncMode = (mode: 'MANUAL' | 'AUTO') => {
+    cloudSyncService.setSyncMode(mode);
+    cloudSyncService.getQueuedCount().then((cnt) => setPendingOutboxCount(cnt)).catch(() => {});
+    setStatusMsg({
+      type: 'info',
+      text:
+        mode === 'MANUAL'
+          ? 'Switched to Manual Mode: 100% local speed, zero background egress. Use Push / Pull buttons on demand.'
+          : 'Switched to Auto Realtime Mode: Live WebSocket background sync activated.',
+    });
+  };
+
   const handlePushAllToCloud = async () => {
     setIsSyncingCloud(true);
     try {
       const res = await cloudSyncService.syncAllToCloud();
+      cloudSyncService.getQueuedCount().then((cnt) => setPendingOutboxCount(cnt)).catch(() => {});
       if (res.success) {
         setStatusMsg({
           type: 'success',
@@ -288,7 +301,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onDataReset }) => {
   const handlePullAllFromCloud = async () => {
     setIsSyncingCloud(true);
     try {
-      const res = await cloudSyncService.pullAllFromCloud();
+      const res = await cloudSyncService.pullAllFromCloud({ fullPull: true });
+      cloudSyncService.getQueuedCount().then((cnt) => setPendingOutboxCount(cnt)).catch(() => {});
       if (res.success) {
         setStatusMsg({
           type: 'success',
@@ -366,26 +380,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onDataReset }) => {
     });
   };
 
-  const handleSeedDemoProducts = async () => {
-    if (confirm('Load 25 standard Indian Kirana demo products into your database?')) {
-      try {
-        await db.seedDemoProducts();
-        await cloudSyncService.syncAllToCloud();
-        setStatusMsg({
-          type: 'success',
-          text: '25 sample Kirana products loaded and synced with Supabase!',
-        });
-        if (onDataReset) onDataReset();
-      } catch (e: unknown) {
-        setStatusMsg({
-          type: 'error',
-          text: 'Failed to seed demo products: ' + (e instanceof Error ? e.message : String(e)),
-        });
-      }
-    }
-  };
-
-
   const handleExecuteDangerAction = async () => {
     if (!pendingDangerAction) return;
 
@@ -454,19 +448,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onDataReset }) => {
           type: 'info',
           text: `Emergency JSON backup downloaded. All Kirana Retail products & operational records wiped!`,
         });
-      } else if (pendingDangerAction === 'RESET_DEMO') {
-        await cloudSyncService.executeStoreVaultReset('WIPE_ALL_FRESH_STORE', true);
-        await db.clearAllRecordsToEmpty();
-        await db.sync_outbox.clear();
-        await db.resetToDemoState();
-        await cloudSyncService.syncAllToCloud();
-        await refreshRealSalesCount();
-        const p = await db.getShopProfile();
-        setProfile(p);
-        setStatusMsg({
-          type: 'success',
-          text: 'Emergency JSON backup downloaded. Database successfully reset to 25 demo products and synchronized with Supabase.',
-        });
       }
 
       setPendingDangerAction(null);
@@ -495,12 +476,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onDataReset }) => {
   const handleClearAllToEmpty = async () => {
     setIsDangerVaultOpen(true);
     setPendingDangerAction('WIPE_EMPTY');
-    setDangerError(null);
-  };
-
-  const handleResetToDemo = async () => {
-    setIsDangerVaultOpen(true);
-    setPendingDangerAction('RESET_DEMO');
     setDangerError(null);
   };
 
@@ -1040,15 +1015,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onDataReset }) => {
           />
         </div>
 
-        <div className="flex justify-end pt-2">
-          <button
-            type="submit"
-            disabled={isSaving}
-            className="px-6 py-2.5 bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-700 text-white rounded-lg text-xs font-bold shadow-md transition active:scale-98 disabled:opacity-50"
-          >
-            {isSaving ? 'Saving...' : saveSuccess ? '✓ Saved!' : 'Save Shop Settings'}
-          </button>
-        </div>
+        {canEditData && (
+          <div className="flex justify-end pt-2">
+            <button
+              type="submit"
+              disabled={isSaving}
+              className="px-6 py-2.5 bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-700 text-white rounded-lg text-xs font-bold shadow-md transition active:scale-98 disabled:opacity-50"
+            >
+              {isSaving ? 'Saving...' : saveSuccess ? '✓ Saved!' : 'Save Shop Settings'}
+            </button>
+          </div>
+        )}
       </form>
 
       {/* 🛠️ Advanced Cloud & Diagnostics (Collapsed by default for clean operator UI) */}
@@ -1081,9 +1058,28 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onDataReset }) => {
         {/* Sync Summary Status Pill */}
         <div className="p-3 bg-slate-50 dark:bg-slate-800/60 rounded-xl flex items-center justify-between">
           <div className="space-y-0.5">
-            <div className="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
-              <span className={`w-2.5 h-2.5 rounded-full ${cloudStatus.status === 'synced' ? 'bg-emerald-500' : cloudStatus.isSyncing ? 'bg-blue-500 animate-spin' : 'bg-amber-500'}`}></span>
-              <span>Sync State: {cloudStatus.message}</span>
+            <div className="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-1.5 flex-wrap">
+              <span className={`w-2.5 h-2.5 rounded-full ${cloudStatus.isSyncing ? 'bg-blue-500 animate-spin' : cloudStatus.status === 'synced' ? 'bg-emerald-500' : 'bg-amber-500'}`}></span>
+              <span>
+                Sync State:{' '}
+                {cloudStatus.isSyncing
+                  ? 'Pushing / Pulling...'
+                  : (cloudStatus.syncMode ?? 'MANUAL') === 'MANUAL'
+                  ? '🟢 Manual Sync Only • 100% Local Speed'
+                  : cloudStatus.message}
+              </span>
+              {cloudStatus.isSyncing && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    cloudSyncService.resetSyncingState();
+                    setCloudStatus(cloudSyncService.getStatus());
+                  }}
+                  className="px-2 py-0.5 rounded bg-rose-500/20 text-rose-300 text-[10px] font-bold hover:bg-rose-500/30 transition cursor-pointer"
+                >
+                  ✕ Cancel &amp; Reset to Local
+                </button>
+              )}
             </div>
             <div className="text-[11px] text-slate-500 dark:text-slate-400">
               Last synced: {cloudStatus.lastSyncedAt ? new Date(cloudStatus.lastSyncedAt).toLocaleString() : 'Never'}
@@ -1091,28 +1087,61 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onDataReset }) => {
           </div>
         </div>
 
+        {/* Sync Mode Information */}
+        <div className="p-3.5 bg-slate-50 dark:bg-slate-800/80 rounded-xl border border-slate-200 dark:border-slate-700/60 space-y-2.5">
+          <div className="flex items-center justify-between flex-wrap gap-2">
+            <div>
+              <span className="text-xs font-bold text-slate-800 dark:text-slate-200 block">
+                Sync Operating Mode
+              </span>
+              <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                100% offline-first local speed • Zero background bandwidth egress
+              </span>
+            </div>
+            <div className="inline-flex rounded-lg px-3 py-1.5 bg-emerald-600/10 border border-emerald-500/30 text-emerald-400 text-xs font-bold items-center gap-1.5">
+              <span className="w-2 h-2 rounded-full bg-emerald-500"></span>
+              <span>Manual Sync Only (Continuous Sync Stopped)</span>
+            </div>
+          </div>
+
+          <div className="p-2.5 rounded-lg bg-emerald-500/10 border border-emerald-500/20 text-[11px] text-emerald-800 dark:text-emerald-300 space-y-1">
+            <div className="font-semibold flex items-center gap-1.5">
+              <span>🛡️ Continuous Sync Disabled • Safe for Live Business</span>
+            </div>
+            <p className="text-slate-600 dark:text-slate-300 text-[10px] leading-relaxed">
+              Continuous live sync is turned OFF to prevent multi-device conflicts. All billing, inventory updates, and khata entries save locally with zero cloud egress.
+              Use <strong>&quot;Push All Tables to Supabase Cloud&quot;</strong> (Owner only) to upload changes, or <strong>&quot;Pull Cloud Records into Device&quot;</strong> to view updates.
+              If the Store Owner forgets to push, any pending changes will automatically push to Supabase after <strong>12 hours</strong> whenever the device has an online connection.
+            </p>
+          </div>
+        </div>
+
         {showAdvancedCloud && (
           <div className="space-y-4 pt-2 border-t border-slate-100 dark:border-slate-800 animate-in fade-in">
             {/* Sync push/pull buttons */}
             <div className="flex flex-wrap gap-3">
-              <button
-                type="button"
-                onClick={handlePushAllToCloud}
-                disabled={isSyncingCloud}
-                className="px-4 py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold flex items-center gap-2 shadow-sm transition disabled:opacity-50"
-              >
-                <Upload className="w-4 h-4" />
-                {isSyncingCloud ? 'Syncing...' : 'Push All Tables to Supabase Cloud'}
-              </button>
+              {canEditData && (
+                <button
+                  type="button"
+                  onClick={handlePushAllToCloud}
+                  disabled={isSyncingCloud || cloudStatus.isSyncing}
+                  className="px-4 py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold flex items-center gap-2 shadow-sm transition disabled:opacity-50"
+                >
+                  <Upload className="w-4 h-4" />
+                  {cloudStatus.activeAction === 'PUSH'
+                    ? 'Pushing All Tables to Cloud...'
+                    : `Push All Tables to Supabase Cloud${pendingOutboxCount > 0 ? ` (${pendingOutboxCount} pending)` : ''}`}
+                </button>
+              )}
 
               <button
                 type="button"
                 onClick={handlePullAllFromCloud}
-                disabled={isSyncingCloud}
+                disabled={isSyncingCloud || cloudStatus.isSyncing}
                 className="px-4 py-2.5 bg-blue-600 hover:bg-blue-500 text-white rounded-xl text-xs font-bold flex items-center gap-2 shadow-sm transition disabled:opacity-50"
               >
                 <Download className="w-4 h-4" />
-                {isSyncingCloud ? 'Pulling...' : 'Pull Cloud Records into Device'}
+                {cloudStatus.activeAction === 'PULL' ? 'Pulling Cloud Records...' : 'Pull Cloud Records into Device'}
               </button>
             </div>
 
@@ -1408,15 +1437,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onDataReset }) => {
               <Trash2 className="w-4 h-4 text-red-600" />
               ⚠️ Wipe Kirana Store Data
             </button>
-
-            <button
-              type="button"
-              data-testid="danger-import-kirana-catalog-btn"
-              onClick={handleSeedDemoProducts}
-              className="px-4 py-2.5 border border-emerald-400 bg-emerald-100 hover:bg-emerald-200 text-emerald-900 rounded-lg text-xs font-bold flex items-center justify-center gap-2 transition shadow-xs"
-            >
-              <span>🛒 Import Kirana Catalog</span>
-            </button>
           </div>
 
           {/* Expanded PIN & "CONFIRM" Guardrail (Iteration 6) */}
@@ -1434,7 +1454,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onDataReset }) => {
                     {pendingDangerAction === 'CLEAR_TRANSACTIONS' && 'Clear Sales, Invoices & Khata Transactions (Preserve Products)'}
                     {pendingDangerAction === 'WIPE_ACTIVE_BUSINESS' && 'Wipe Kirana Store Data'}
                     {pendingDangerAction === 'WIPE_EMPTY' && 'Wipe All Records (100% Empty Fresh Store)'}
-                    {pendingDangerAction === 'RESET_DEMO' && 'Reset Entire Database to 25 Sample Kirana Products'}
                   </p>
                 </div>
                 <button
@@ -1520,69 +1539,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onDataReset }) => {
             </div>
           )}
         </div>
-      </div>
-
-      {/* Developer & Testing Sandbox (Demo Products - Hidden & Collapsed by Default) */}
-      <div className="bg-slate-50 dark:bg-slate-900/40 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 space-y-3 transition-colors">
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-2 text-slate-600 dark:text-slate-300">
-            <div className="p-2 bg-purple-100 dark:bg-purple-950/60 text-purple-700 dark:text-purple-300 rounded-xl">
-              <FlaskConical className="w-4 h-4" />
-            </div>
-            <div>
-              <h3 className="text-xs font-bold uppercase tracking-wider text-slate-800 dark:text-slate-200">
-                Developer &amp; Testing Sandbox
-              </h3>
-              <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                Hidden demo product seeding tools (for software evaluation only)
-              </p>
-            </div>
-          </div>
-          <button
-            type="button"
-            data-testid="toggle-sandbox-btn"
-            onClick={() => setShowDemoTools(!showDemoTools)}
-            className="px-3 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white border border-slate-300 dark:border-slate-700 rounded-xl bg-white dark:bg-slate-800 transition shadow-2xs"
-          >
-            {showDemoTools ? 'Hide Sandbox' : 'Show Sandbox'}
-          </button>
-        </div>
-
-        {showDemoTools && (
-          <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-3 animate-in fade-in">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div className="text-xs text-slate-600 dark:text-slate-400">
-                <span className="font-bold block text-slate-900 dark:text-white">Load 25 Sample Kirana Products</span>
-                Seeds 25 realistic Indian Kirana products (sugar, salt, oils, biscuits, grains) to test billing without entering manual catalog items.
-              </div>
-              <button
-                type="button"
-                data-testid="load-demo-products-btn"
-                onClick={handleSeedDemoProducts}
-                className="px-4 py-2 border border-purple-300 dark:border-purple-800 bg-purple-50 dark:bg-purple-950/40 hover:bg-purple-100 dark:hover:bg-purple-900/60 text-purple-900 dark:text-purple-200 rounded-xl text-xs font-bold flex items-center justify-center gap-2 transition shrink-0 shadow-2xs"
-              >
-                <Sparkles className="w-4 h-4 text-purple-600 dark:text-purple-400" />
-                <span>Load 25 Sample Kirana Demo Products</span>
-              </button>
-            </div>
-
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-3 border-t border-slate-200/60 dark:border-slate-800/60">
-              <div className="text-xs text-slate-600 dark:text-slate-400">
-                <span className="font-bold block text-slate-900 dark:text-white">Full Demo Reset (25 Products + Demo Customers)</span>
-                Resets the store back to initial developer demonstration state with demo inventory and customers.
-              </div>
-              <button
-                type="button"
-                onClick={handleResetToDemo}
-                disabled={!hasPermission('DATA_WIPE')}
-                className="px-4 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100 text-slate-800 dark:text-slate-200 rounded-xl text-xs font-semibold flex items-center justify-center gap-2 transition shrink-0 shadow-2xs disabled:opacity-40"
-              >
-                <RotateCcw className="w-4 h-4 text-slate-600 dark:text-slate-400" />
-                <span>Full Demo Reset (25 Products + Demo Customers)</span>
-              </button>
-            </div>
-          </div>
-        )}
       </div>
     </div>
   );

@@ -146,22 +146,17 @@ describe('105-Product Marathi/English Sheet Importer & Uniform 160x160 Image Eng
     expect(within(dropdown).getAllByText(/साबण/i).length).toBeGreaterThan(0);
   });
 
-  it('5. InventoryView renders "📥 Import CSV / Sheet (Auto-Barcode + Auto-Image)" button and imports all 105 products in 1 click', async () => {
+  it('5. InventoryView renders "📥 Import CSV" button and hides built-in sample product presets', async () => {
     const initialProducts = await db.products.toArray();
     render(<InventoryView products={initialProducts} />);
 
     const openImportBtn = screen.getByTestId('import-csv-sheet-btn');
     fireEvent.click(openImportBtn);
 
-    const load105Btn = await screen.findByTestId('import-105-maharashtra-btn');
-    fireEvent.click(load105Btn);
-
-    const banner = await screen.findByTestId('csv-import-success-banner', {}, { timeout: 10000 });
-    expect(banner.textContent).toContain('105');
-
-    const countAfter = await db.products.count();
-    expect(countAfter).toBe(105);
-  }, 15000);
+    expect(screen.getByTestId('csv-file-input')).toBeInTheDocument();
+    expect(screen.queryByTestId('import-105-maharashtra-btn')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('import-170-master-btn')).not.toBeInTheDocument();
+  });
 
   it('6. ProductModal allows smooth typing without auto-selection or character limits, and persists product edits to IndexedDB & Supabase sync without reverting', async () => {
     await bulkImportKiranaProducts(MAHARASHTRA_105_KIRANA_CATALOG.slice(0, 2));

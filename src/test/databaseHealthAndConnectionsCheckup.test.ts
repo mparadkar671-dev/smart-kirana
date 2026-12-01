@@ -232,6 +232,8 @@ describe('Comprehensive Database Health, Schemas & Connections Checkup', () => {
       'sale_items',
       'khata_transactions',
       'inventory_logs',
+      'inventory_lots',
+      'sale_item_lot_allocations',
       'daily_galla_sessions',
       'expenses_and_drawings',
     ]);

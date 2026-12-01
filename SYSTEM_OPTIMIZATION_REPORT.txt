@@ -1,0 +1,164 @@
+================================================================================
+SMART KIRANA POS — SYSTEM OPTIMIZATION, PERFORMANCE & ARCHITECTURE AUDIT REPORT
+Generated: 2026-11-15 | Status: Read-Only Blueprint (No Code Changes Applied)
+================================================================================
+
+This document outlines concrete, high-impact improvements across 4 layers:
+  1. App & Bundle Performance (React + Vite)
+  2. Codebase & Architecture Modularization
+  3. Database & Multi-Device Sync (Dexie.js + Supabase PostgreSQL)
+  4. Algorithms & Data Structures
+
+--------------------------------------------------------------------------------
+1. APP & BUNDLE PERFORMANCE (REACT + VITE)
+--------------------------------------------------------------------------------
+Current Observation:
+  - In src/App.tsx, all 6 major views (POSView, InventoryView, KhataView,
+    GallaView, ReportsView, SettingsView) and heavy third-party libraries
+    (jspdf ^4.2.1, jspdf-autotable ^5.0.9, xlsx ^0.18.5, html5-qrcode ^2.3.8)
+    plus static catalogs (MAHARASHTRA_105_KIRANA_CATALOG, MAHARASHTRA_170_KIRANA_CATALOG)
+    are eagerly imported at startup. Zero React.lazy() boundaries exist.
+  - MainApp in src/App.tsx runs root-level useLiveQuery() on products and
+    customers, re-rendering parent state whenever any row changes.
+
+Recommended Improvements:
+  [A] Route/Tab-Level Code Splitting (React.lazy + Suspense)
+      - Lazy-load ReportsView (2,159 lines), SettingsView (1,589 lines),
+        InventoryView (966 lines), KhataView (837 lines), and GallaView.
+      - Dynamically import `jspdf`, `jspdf-autotable`, and `xlsx` ONLY inside
+        the PDF/Excel export functions when the user clicks "Export".
+      - Dynamically import `html5-qrcode` ONLY when the camera scanner opens.
+      -> Demo Impact: Cuts initial JS bundle download & parse time by ~50-65%,
+         making cold boot on low-end Android phones/tablets ~2x-3x faster.
+
+  [B] Virtualized Lists & Memoized POS Cards
+      - Wrap POS Fast-Tap cards and Inventory table rows in React.memo() with
+        stable callbacks (useCallback).
+      - Virtualize long tables (InventoryView, ReportsView Bill Register,
+        KhataView ledger) using lightweight windowing so rendering 2,000+
+        products or 10,000+ invoices renders only ~20 visible DOM rows.
+      -> Demo Impact: Keeps scroll & search typing locked at 60 FPS even as
+         the shop catalog grows from 200 to 5,000+ SKUs.
+
+--------------------------------------------------------------------------------
+2. CODEBASE & ARCHITECTURE MODULARIZATION
+--------------------------------------------------------------------------------
+Current Observation (Largest Files in src/):
+  - src/services/cloudSyncService.ts        2,737 lines (105.8 KB)
+  - src/components/reports/ReportsView.tsx  2,159 lines (116.2 KB)
+  - src/services/reportsService.ts          2,005 lines (73.8 KB)
+  - src/components/pos/POSView.tsx          1,661 lines (70.5 KB)
+  - src/components/settings/SettingsView.tsx 1,589 lines (72.7 KB)
+  - src/components/inventory/ProductModal.tsx 1,299 lines (59.5 KB)
+  - src/services/homemadeFoodService.ts     1,197 lines (43.4 KB)
+  - src/db/db.ts                            1,176 lines (52.6 KB)
+  - Legacy localStorage key fragmentation: `smart_kirana_shop_id` is still
+    referenced in wholesalerService.ts, db.ts, and csvCatalogImporter.ts
+    instead of a single `getActiveShopId()` helper using `kirana_active_shop_id`.
+
+Recommended Improvements:
+  [A] Split Monolithic Services & Views by Domain
+      - Break cloudSyncService.ts into:
+          * sync/sanitizers.ts (table payload sanitizers)
+          * sync/outboxWorker.ts (push queue & retry/backoff)
+          * sync/deltaPuller.ts (incremental pull & reconciliation)
+          * sync/realtimeManager.ts (Supabase WebSocket + BroadcastChannel)
+      - Break ReportsView.tsx into one component per tab (PnlTab, UdhariTab,
+        GallaTab, LoanSetAsideTab, etc.) loaded lazily.
+      - Break reportsService.ts into focused modules + shared export helpers
+        (pdfExporter.ts, excelExporter.ts).
+
+  [B] Unify Tenant Context & Storage Keys
+      - Replace all direct `localStorage.getItem('smart_kirana_shop_id')` and
+        `localStorage.getItem('kirana_active_shop_id')` calls with a single
+        canonical `getActiveShopId()` in tenantManager.ts.
+      -> Demo Impact: Eliminates cross-device shop_id mismatches and makes
+         debugging/testing 3x faster.
+
+--------------------------------------------------------------------------------
+3. DATABASE & SYNC OPTIMIZATIONS (DEXIE.JS + SUPABASE POSTGRESQL)
+--------------------------------------------------------------------------------
+Current Observation:
+  - 171 `.toArray()` full-table scans across `src/`. Most queries read every
+    row from IndexedDB into JS arrays and filter in memory.
+  - `reconcileAllStockAndBalances()` (src/db/db.ts:911) is called on EVERY
+    incoming WebSocket `inventory_logs` or `khata_transactions` event
+    (cloudSyncService.ts:873), scanning all products, logs, customers, and
+    khata rows across the entire database.
+  - In supabase_schema.sql, `customers`, `sales_invoices`, and
+    `daily_galla_sessions` have `created_at` but NO `updated_at` column,
+    meaning REST delta-sync cannot detect in-place updates (Udhari balance
+    changes, invoice returns, Galla closings) via `updated_at > lastSync`.
+
+Recommended Improvements:
+  [A] Targeted Single-Entity Reconciliation (O(1) vs O(N))
+      - Replace `reconcileAllStockAndBalances()` on WebSocket events with
+        `reconcileProductStock(productId)` and `reconcileCustomerBalance(customerId)`.
+      - Only run full `reconcileAllStockAndBalances()` on initial startup or
+        manual repair.
+      -> Demo Impact: Reduces WebSocket event processing time from ~80-300ms
+         (growing linearly with history) to < 5ms constant time.
+
+  [B] Indexed Dexie Range Queries Instead of Full `.toArray()`
+      - Use Dexie compound indexes (`[shop_id+created_at]`, `[product_id+created_at]`)
+        with `.between([shopId, startIso], [shopId, endIso])` in ReportsService
+        and LoanAccountService instead of loading all historical invoices.
+      -> Demo Impact: Today/This Week/This Month reports stay fast (< 20ms)
+         even after 50,000+ invoices accumulate.
+
+  [C] Add `updated_at` + Composite Indexes in Supabase PostgreSQL
+      - Add `updated_at TIMESTAMPTZ DEFAULT NOW()` (with auto-update trigger)
+        to `customers`, `sales_invoices`, and `daily_galla_sessions`.
+      - Add composite indexes in Supabase:
+          CREATE INDEX idx_products_shop_updated ON public.products(shop_id, updated_at);
+          CREATE INDEX idx_invoices_shop_created ON public.sales_invoices(shop_id, created_at);
+          CREATE INDEX idx_lots_shop_product ON public.inventory_lots(shop_id, product_id);
+      -> Demo Impact: Enables 100% accurate delta sync across ALL mutable tables
+         and keeps Supabase query execution < 10ms as row counts scale.
+
+--------------------------------------------------------------------------------
+4. ALGORITHMS & DATA STRUCTURES
+--------------------------------------------------------------------------------
+Current Observation:
+  - Several report loops use `array.find(...)` inside `for` loops (O(N * M)),
+    for example in LoanAccountService.getLoanFundedInventoryReport() where
+    `allProducts.find((p) => p.id === ...)` runs inside loops over `allLogs`
+    and `allSaleItems`.
+  - POS search scans and substring-matches every product on every keystroke.
+
+Recommended Improvements:
+  [A] O(1) Hash Map Lookups in Reports & Checkout
+      - Pre-build `productMap = new Map(allProducts.map(p => [p.id, p]))` and
+        `invoiceMap` once before iterating over `saleItems` / `inventoryLogs` /
+        `lotAllocations`.
+      -> Demo Impact: Turns O(N * M) report aggregation (e.g., 1,000 products x
+         20,000 sale items = 20,000,000 comparisons) into O(N + M) = 21,000 ops.
+
+  [B] Pre-Normalized Search Index for POS & Inventory
+      - Pre-compute a lowercase `search_blob` string (`name + marathi_name +
+        short_code + barcode + search_keywords`) when products load or update,
+        and rank exact `short_code` / `barcode` matches first via a Map.
+      -> Demo Impact: Sub-millisecond barcode & keyboard F2 search regardless
+         of catalog size.
+
+  [C] Debounced Event Coalescing for UI Refresh
+      - Coalesce rapid multi-row `kirana-db-updated` bursts (e.g., 20-item bill
+        inserting 20 sale_items + 20 lot_allocations + 20 inventory_logs) into
+        a single UI refresh tick per 250ms.
+
+--------------------------------------------------------------------------------
+5. BEFORE vs AFTER SUMMARY (PROJECTED SYSTEM IMPACT)
+--------------------------------------------------------------------------------
+  Area                     | Current State               | After Optimization
+  -------------------------|-----------------------------|----------------------------
+  Initial App Load         | Eagerly loads all 6 views   | ~50-65% smaller initial JS,
+                           | + jspdf/xlsx/html5-qrcode   | lazy-loaded tabs & exporters
+  WebSocket Sync Handler   | Full DB reconcile on every  | < 5ms single-record update
+                           | log/khata event             | (O(1) per product/customer)
+  Report Aggregation       | Full .toArray() + nested    | Indexed range queries +
+                           | .find() O(N * M) loops      | O(N + M) Map lookups
+  Supabase Egress          | (Already fixed in Option A) | < 100-300 MB/mo with full
+                           |                             | updated_at delta coverage
+  Code Maintainability     | 2,700-line sync & 2,100-    | Clean domain modules (<400
+                           | line report monoliths       | lines/file), zero key drift
+================================================================================

@@ -12,7 +12,7 @@ import {
 } from '../types';
 import { roundCurrency, toPaise, toRupees } from '../utils/math';
 import { getActiveShopId, getActiveBusinessType } from '../utils/businessFirewall';
-import { isHomemadeShopId } from './tenantManager';
+import { isHomemadeShopId, assertCanWrite } from './tenantManager';
 import { cloudSyncService } from './cloudSyncService';
 
 export class GallaService {
@@ -69,6 +69,7 @@ export class GallaService {
    * Sets morning opening cash in drawer and recalculates expected closing cash strictly for active shop_id
    */
   static async setOpeningCash(sessionDate: string, openingCash: number, customShopId?: string): Promise<DailyGallaSession> {
+    assertCanWrite('set opening cash');
     const activeShopId = customShopId || getActiveShopId();
     const activeBiz = isHomemadeShopId(activeShopId) ? 'HOMEMADE_FOOD' : getActiveBusinessType();
     let updated!: DailyGallaSession;
@@ -156,6 +157,7 @@ export class GallaService {
     shop_id?: string;
     business_type?: string;
   }): Promise<{ expense: ExpenseAndDrawing; session?: DailyGallaSession }> {
+    assertCanWrite('record expenses');
     if (params.amount <= 0) throw new Error('Expense amount must be greater than zero');
 
     const expAmount = roundCurrency(params.amount);
@@ -274,6 +276,7 @@ export class GallaService {
     actualCountedCash: number,
     customShopId?: string
   ): Promise<DailyGallaSession> {
+    assertCanWrite('record evening cash count');
     const activeShopId = customShopId || getActiveShopId();
     const activeBiz = isHomemadeShopId(activeShopId) ? 'HOMEMADE_FOOD' : getActiveBusinessType();
     let updated!: DailyGallaSession;
@@ -315,6 +318,7 @@ export class GallaService {
    * Restores product stock with RETURN_IN logs and reverses customer udhari balance atomically.
    */
   static async voidInvoice(invoiceId: string): Promise<SalesInvoice> {
+    assertCanWrite('void invoices');
     let voidedInvoice!: SalesInvoice;
 
     await db.transaction(

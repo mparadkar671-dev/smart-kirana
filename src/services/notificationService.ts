@@ -2,6 +2,7 @@ import { db } from '../db/db';
 import { supabase } from '../lib/supabase';
 import { AppNotification, NotificationCategory, NotificationType, StoreUser } from '../types';
 import { playNotificationChime } from '../utils/sound';
+import { cloudSyncService } from './cloudSyncService';
 
 type NotificationListener = (notifications: AppNotification[]) => void;
 
@@ -217,9 +218,9 @@ class NotificationService {
       try {
         let storeUsers = await db.getStoreUsers();
 
-        // Also check Supabase store_users if connected (skip in test environment to prevent timeout)
+        // Also check Supabase store_users if connected and in AUTO mode (skip in test or MANUAL mode to prevent egress)
         const isTestEnv = typeof import.meta !== 'undefined' && import.meta.env?.MODE === 'test';
-        if (supabase && !isTestEnv) {
+        if (supabase && !isTestEnv && cloudSyncService.getSyncMode() === 'AUTO') {
           try {
             const { data: cloudUsers } = await supabase.from('store_users').select('*');
             if (cloudUsers && cloudUsers.length > 0) {
@@ -405,7 +406,7 @@ class NotificationService {
 
       // Sync approval to Supabase
       const isTestEnv = typeof import.meta !== 'undefined' && import.meta.env?.MODE === 'test';
-      if (supabase && !isTestEnv) {
+      if (supabase && !isTestEnv && cloudSyncService.getSyncMode() === 'AUTO') {
         try {
           await supabase.from('store_users').upsert({
             id: existing.id,
@@ -450,7 +451,7 @@ class NotificationService {
     try {
       await db.store_users.delete(userRecordId);
       const isTestEnv = typeof import.meta !== 'undefined' && import.meta.env?.MODE === 'test';
-      if (supabase && !isTestEnv) {
+      if (supabase && !isTestEnv && cloudSyncService.getSyncMode() === 'AUTO') {
         try {
           await supabase.from('store_users').delete().eq('id', userRecordId);
         } catch {
