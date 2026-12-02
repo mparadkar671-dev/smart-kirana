@@ -1,5 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { db, kiranaDb, performCleanSlateV3IfNeeded } from '../db/db';
+import { InventoryView } from '../components/inventory/InventoryView';
 import { InventoryService } from '../services/inventoryService';
 import { BillingService } from '../services/billingService';
 import { KhataService } from '../services/khataService';
@@ -161,5 +163,54 @@ describe('Owner-Only CRUD, Manager Spectator Mode & 12-Hour Auto-Push Verificati
     localStorage.setItem('kirana_active_user_role', 'OWNER');
     await cloudSyncService.checkAndRun12HourAutoPush();
     expect(syncSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('5. Deleting a product requires Owner PIN authentication and queues permanent DELETE in sync_outbox', async () => {
+    localStorage.setItem('kirana_active_user_role', 'OWNER');
+    const prod = await InventoryService.createProduct({
+      name: 'Protected Salt',
+      short_code: 'PRS1',
+      category: 'Grains & Staples',
+      unit_type: 'PCS',
+      purchase_price: 18,
+      selling_price: 22,
+      mrp: 25,
+      current_stock: 15,
+      low_stock_threshold: 3,
+      is_quick_tap: false,
+    });
+
+    render(<InventoryView products={[prod]} />);
+
+    // Click Delete icon on the product row
+    const deleteBtn = screen.getByTitle('Delete Product');
+    fireEvent.click(deleteBtn);
+
+    // Owner PIN modal opens
+    const pinInput = await screen.findByTestId('delete-product-pin-input');
+    const confirmBtn = screen.getByTestId('confirm-delete-product-btn');
+
+    // Wrong PIN -> blocked
+    fireEvent.change(pinInput, { target: { value: '9999' } });
+    fireEvent.click(confirmBtn);
+
+    const errBanner = await screen.findByTestId('delete-product-pin-error');
+    expect(errBanner).toBeInTheDocument();
+    expect(await db.products.get(prod.id)).toBeDefined();
+
+    // Valid default PIN (1234) -> deleted locally & DELETE queued in sync_outbox for Supabase
+    fireEvent.change(pinInput, { target: { value: '1234' } });
+    fireEvent.click(confirmBtn);
+
+    await waitFor(async () => {
+      expect(await db.products.get(prod.id)).toBeUndefined();
+    });
+
+    const pendingDeletes = await db.sync_outbox
+      .where('table_name')
+      .equals('products')
+      .filter((item) => item.operation === 'DELETE' && item.payload?.id === prod.id && item.status === 'PENDING')
+      .toArray();
+    expect(pendingDeletes.length).toBe(1);
   });
 });

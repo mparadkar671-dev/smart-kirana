@@ -2967,7 +2967,21 @@ class CloudSyncService {
           const targetId = item.payload?.id as string;
           if (targetId) {
             const { error } = await supabase.from(item.table_name).delete().eq('id', targetId);
-            if (error && error.code !== 'PGRST205') throw new Error(error.message);
+            if (error && error.code !== 'PGRST205') {
+              const isFkConflict =
+                item.table_name === 'products' &&
+                (error.code === '23503' || error.message.toLowerCase().includes('foreign key'));
+              if (isFkConflict) {
+                await supabase.from('sale_items').delete().eq('product_id', targetId);
+                await supabase.from('inventory_logs').delete().eq('product_id', targetId);
+                const retry = await supabase.from('products').delete().eq('id', targetId);
+                if (retry.error && retry.error.code !== 'PGRST205') {
+                  throw new Error(retry.error.message);
+                }
+              } else {
+                throw new Error(error.message);
+              }
+            }
           }
         }
 

@@ -6,6 +6,7 @@ import { StockAdjustmentModal } from './StockAdjustmentModal';
 import { RestockAlertsView } from './RestockAlertsView';
 import { WholesalerPurchaseModal } from './WholesalerPurchaseModal';
 import { InventoryService } from '../../services/inventoryService';
+import { SecurityAuditService } from '../../services/securityAuditService';
 import { filterProductsForBusiness, getActiveBusinessType } from '../../utils/businessFirewall';
 import {
   parseKiranaCatalogCsv,
@@ -35,6 +36,8 @@ import {
   FileSpreadsheet,
   ImagePlus,
   CheckCircle,
+  Lock,
+  KeyRound,
 } from 'lucide-react';
 
 interface InventoryViewProps {
@@ -182,21 +185,15 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
     setSelectedProductIds(next);
   };
 
-  const handleBulkDelete = async () => {
+  const handleBulkDelete = () => {
     if (selectedProductIds.size === 0) return;
-    const confirmMsg = `Are you sure you want to delete ${selectedProductIds.size} selected products? This will remove them from the inventory.`;
-    if (!window.confirm(confirmMsg)) return;
-
-    setIsBulkProcessing(true);
-    try {
-      await InventoryService.bulkDeleteProducts(Array.from(selectedProductIds));
-      setSelectedProductIds(new Set());
-      if (onRefresh) onRefresh();
-    } catch (err: any) {
-      alert(`Bulk delete failed: ${err.message}`);
-    } finally {
-      setIsBulkProcessing(false);
-    }
+    setDeletePin('');
+    setDeletePinError(null);
+    setDeleteAuthTarget({
+      ids: Array.from(selectedProductIds),
+      label: `${selectedProductIds.size} selected products`,
+      isBulk: true,
+    });
   };
 
   const handleBulkToggleQuickTap = async (enable: boolean) => {
@@ -250,10 +247,45 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
     setIsAdjustmentModalOpen(true);
   };
 
-  const handleDelete = async (p: Product) => {
-    if (window.confirm(`Are you sure you want to delete ${p.name}? This will remove it from inventory.`)) {
-      await InventoryService.deleteProduct(p.id);
+  const [deleteAuthTarget, setDeleteAuthTarget] = useState<{ ids: string[]; label: string; isBulk: boolean } | null>(null);
+  const [deletePin, setDeletePin] = useState('');
+  const [deletePinError, setDeletePinError] = useState<string | null>(null);
+  const [isDeletingAuth, setIsDeletingAuth] = useState(false);
+
+  const handleDelete = (p: Product) => {
+    setDeletePin('');
+    setDeletePinError(null);
+    setDeleteAuthTarget({
+      ids: [p.id],
+      label: p.name,
+      isBulk: false,
+    });
+  };
+
+  const handleConfirmAuthenticatedDelete = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!deleteAuthTarget) return;
+    setDeletePinError(null);
+    setIsDeletingAuth(true);
+    try {
+      const authRes = await SecurityAuditService.verifyManagerPin(deletePin.trim());
+      if (!authRes.valid) {
+        setDeletePinError(authRes.message || 'Invalid Owner Security PIN.');
+        return;
+      }
+      if (deleteAuthTarget.isBulk) {
+        await InventoryService.bulkDeleteProducts(deleteAuthTarget.ids);
+        setSelectedProductIds(new Set());
+      } else {
+        await InventoryService.deleteProduct(deleteAuthTarget.ids[0]);
+      }
+      setDeleteAuthTarget(null);
+      setDeletePin('');
       if (onRefresh) onRefresh();
+    } catch (err: any) {
+      setDeletePinError(err?.message || 'Delete failed.');
+    } finally {
+      setIsDeletingAuth(false);
     }
   };
 
@@ -850,6 +882,92 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
           if (onRefresh) onRefresh();
         }}
       />
+
+      {/* Simple Owner PIN Authentication Modal for Product Deletion */}
+      {deleteAuthTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs animate-in fade-in"
+          data-testid="delete-auth-modal"
+        >
+          <div className="bg-white dark:bg-slate-900 rounded-2xl shadow-2xl border border-red-200 dark:border-red-900/60 p-5 max-w-sm w-full space-y-4">
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex items-center gap-2.5">
+                <div className="p-2 bg-red-100 dark:bg-red-950/60 text-red-600 dark:text-red-400 rounded-xl">
+                  <Lock className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                    Confirm Product Delete
+                  </h3>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Owner PIN required to prevent accidental deletion
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDeleteAuthTarget(null)}
+                className="p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 rounded-lg"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-3 bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900/40 rounded-xl text-xs text-red-800 dark:text-red-300">
+              You are permanently deleting <strong>{deleteAuthTarget.label}</strong>. After clicking <strong>Push Cloud</strong>, it will also be permanently deleted from Supabase.
+            </div>
+
+            <form onSubmit={handleConfirmAuthenticatedDelete} className="space-y-3">
+              <div>
+                <label className="block text-[11px] font-bold uppercase text-slate-600 dark:text-slate-400 mb-1">
+                  Enter Owner Security PIN (Default: 1234)
+                </label>
+                <div className="relative">
+                  <input
+                    type="password"
+                    inputMode="numeric"
+                    autoFocus
+                    required
+                    data-testid="delete-product-pin-input"
+                    value={deletePin}
+                    onChange={(e) => setDeletePin(e.target.value)}
+                    placeholder="Enter Owner PIN"
+                    className="w-full px-3 py-2 pr-9 bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-xl text-sm font-mono font-bold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-red-500"
+                  />
+                  <KeyRound className="w-4 h-4 text-slate-400 absolute right-3 top-2.5" />
+                </div>
+              </div>
+
+              {deletePinError && (
+                <div
+                  data-testid="delete-product-pin-error"
+                  className="p-2 bg-red-100 dark:bg-red-950/60 text-red-800 dark:text-red-300 rounded-lg text-xs font-bold"
+                >
+                  {deletePinError}
+                </div>
+              )}
+
+              <div className="flex gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setDeleteAuthTarget(null)}
+                  className="flex-1 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isDeletingAuth || !deletePin.trim()}
+                  data-testid="confirm-delete-product-btn"
+                  className="flex-1 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-bold shadow-sm transition disabled:opacity-50"
+                >
+                  {isDeletingAuth ? 'Deleting...' : 'Delete Permanently'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
