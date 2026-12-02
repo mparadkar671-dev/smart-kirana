@@ -45,7 +45,6 @@ function isLegacyDuplicateId(id?: string | null): boolean {
   return (
     id.startsWith('prod-105-') ||
     id.startsWith('prod-csv-') ||
-    id.startsWith('prod-170-') ||
     /^prod-0(0[1-9]|1[0-9]|2[0-5])$/.test(id)
   );
 }

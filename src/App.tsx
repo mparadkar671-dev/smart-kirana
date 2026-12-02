@@ -59,12 +59,11 @@ const MainApp: React.FC = () => {
         cloudSyncService.unsubscribeRealtime();
         cloudSyncService.resetSyncingState();
 
-        // Purge any auto-seeded / sample / fake products (prod-001..025, prod-105-*, prod-csv-*, prod-170-*)
-        // so only manually added products remain in inventory (both on existing and new device logins).
+        // Purge only legacy duplicate / 25-demo sample IDs (prod-001..025, prod-105-*, prod-csv-*)
+        // while preserving manually added & cloud-imported products (including prod-170-*).
         const isAutoSampleId = (id: string) =>
           id.startsWith('prod-105-') ||
           id.startsWith('prod-csv-') ||
-          id.startsWith('prod-170-') ||
           /^prod-0(0[1-9]|1[0-9]|2[0-5])$/.test(id);
 
         try {
