@@ -1,5 +1,5 @@
 import { db } from '../db/db';
-import { LoanAccount, Product, InventoryLog, SaleItem, SalesInvoice } from '../types';
+import { LoanAccount, LoanStockSalePriority, Product, InventoryLog, SaleItem, SalesInvoice } from '../types';
 import { roundCurrency, roundQty } from '../utils/math';
 import { cloudSyncService } from './cloudSyncService';
 
@@ -10,6 +10,7 @@ export interface CreateLoanAccountInput {
   interest_rate_pct?: number;
   emi_or_daily_target?: number;
   amount_repaid?: number;
+  stock_sale_priority?: LoanStockSalePriority;
   notes?: string;
 }
 
@@ -46,6 +47,9 @@ export interface LoanAccountSummaryRow {
   linkedProductsCount: number;
   totalPurchasedFromLoan: number;
   unallocatedLoanBalance: number;
+  cashInLoanBox: number;
+  totalCapitalPool: number;
+  repaymentProgressPct: number;
   currentStockValuationAtCost: number;
   currentStockValuationAtRetail: number;
   totalSalesRevenue: number;
@@ -76,6 +80,9 @@ export interface LoanInventoryReportData {
     totalLoanSanctioned: number;
     totalLoanAllocatedToStock: number;
     totalStockRemainingAtCost: number;
+    totalLoanCashInBox: number;
+    totalAmountRepaid: number;
+    totalRemainingToRepay: number;
     totalSalesRevenue: number;
     totalPrincipalRecoveredFromSales: number;
     totalNetProfit: number;
@@ -97,6 +104,22 @@ export class LoanAccountService {
     return 'current_shop';
   }
 
+  static getStoredSalePriority(loanId: string): LoanStockSalePriority {
+    if (typeof localStorage !== 'undefined') {
+      const val = localStorage.getItem(`kirana_loan_sale_priority_${loanId}`);
+      if (val === 'LOAN_STOCK_FIRST' || val === 'OWN_STOCK_FIRST') {
+        return val;
+      }
+    }
+    return 'OWN_STOCK_FIRST';
+  }
+
+  static setStoredSalePriority(loanId: string, priority: LoanStockSalePriority): void {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(`kirana_loan_sale_priority_${loanId}`, priority);
+    }
+  }
+
   /**
    * Returns all active loan accounts for the current shop
    */
@@ -109,6 +132,10 @@ export class LoanAccountService {
           (!l.shop_id || l.shop_id === targetShopId || l.shop_id === 'current_shop') &&
           l.is_active !== false
       )
+      .map((l) => ({
+        ...l,
+        stock_sale_priority: l.stock_sale_priority || this.getStoredSalePriority(l.id),
+      }))
       .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
   }
 
@@ -125,6 +152,7 @@ export class LoanAccountService {
 
     const shopId = this.getActiveShopId();
     const now = new Date().toISOString();
+    const priority: LoanStockSalePriority = input.stock_sale_priority || 'OWN_STOCK_FIRST';
     const loan: LoanAccount = {
       id: `loan-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
       shop_id: shopId,
@@ -134,11 +162,13 @@ export class LoanAccountService {
       interest_rate_pct: input.interest_rate_pct ? Number(input.interest_rate_pct) : 0,
       emi_or_daily_target: input.emi_or_daily_target ? roundCurrency(input.emi_or_daily_target) : 0,
       amount_repaid: roundCurrency(input.amount_repaid || 0),
+      stock_sale_priority: priority,
       is_active: true,
       notes: input.notes?.trim() || '',
       created_at: now,
       updated_at: now,
     };
+    this.setStoredSalePriority(loan.id, priority);
 
     await db.transaction('rw', [db.loan_accounts, db.sync_outbox], async () => {
       await db.loan_accounts.add(loan);
@@ -169,11 +199,30 @@ export class LoanAccountService {
       ...updates,
       updated_at: new Date().toISOString(),
     };
+    if (updates.name !== undefined) {
+      patched.name = updates.name.trim() || existing.name;
+    }
+    if (updates.lender_name !== undefined) {
+      patched.lender_name = updates.lender_name.trim() || 'Bank / Microfinance Lender';
+    }
+    if (updates.notes !== undefined) {
+      patched.notes = updates.notes.trim();
+    }
     if (updates.principal_amount !== undefined) {
       patched.principal_amount = roundCurrency(updates.principal_amount);
     }
+    if (updates.emi_or_daily_target !== undefined) {
+      patched.emi_or_daily_target = roundCurrency(updates.emi_or_daily_target);
+    }
+    if (updates.interest_rate_pct !== undefined) {
+      patched.interest_rate_pct = Number(updates.interest_rate_pct) || 0;
+    }
     if (updates.amount_repaid !== undefined) {
       patched.amount_repaid = roundCurrency(updates.amount_repaid);
+    }
+    if (updates.stock_sale_priority !== undefined) {
+      patched.stock_sale_priority = updates.stock_sale_priority;
+      this.setStoredSalePriority(id, updates.stock_sale_priority);
     }
 
     await db.transaction('rw', [db.loan_accounts, db.sync_outbox], async () => {
@@ -210,21 +259,47 @@ export class LoanAccountService {
   }
 
   /**
-   * Deletes a Loan Account
+   * Deletes a Loan Account and unlinks any products referencing it
    */
   static async delete(id: string): Promise<void> {
-    await db.transaction('rw', [db.loan_accounts, db.sync_outbox], async () => {
+    const existing = await db.loan_accounts.get(id);
+    const shopId = existing?.shop_id || this.getActiveShopId();
+    const nowIso = new Date().toISOString();
+
+    await db.transaction('rw', [db.loan_accounts, db.products, db.sync_outbox], async () => {
+      const linkedProducts = await db.products.where('loan_account_id').equals(id).toArray();
+      for (const prod of linkedProducts) {
+        const updates = {
+          loan_account_id: null,
+          is_loan_funded: false,
+          updated_at: nowIso,
+        };
+        await db.products.update(prod.id, updates);
+        await db.queueSync(
+          {
+            table_name: 'products',
+            operation: 'UPDATE',
+            payload: { id: prod.id, ...updates },
+            shop_id: prod.shop_id || shopId,
+          },
+          db.sync_outbox
+        );
+      }
+
       await db.loan_accounts.delete(id);
       await db.queueSync(
         {
           table_name: 'loan_accounts',
           operation: 'DELETE',
           payload: { id },
-          shop_id: 'current_shop',
+          shop_id: shopId,
         },
         db.sync_outbox
       );
     });
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(`kirana_loan_sale_priority_${id}`);
+    }
     cloudSyncService.deleteLoanAccount?.(id);
     cloudSyncService.flushOutbox().catch(() => {});
   }
@@ -522,6 +597,17 @@ export class LoanAccountService {
         rowsForLoan.reduce((s, r) => s + r.todayNetProfit, 0)
       );
 
+      const amountRepaid = roundCurrency(loan.amount_repaid || 0);
+      const remainingLoanToRepay = roundCurrency(Math.max(0, loan.principal_amount - amountRepaid));
+      // Rotating Loan Capital Box: Cash currently available in the loan box (unspent + recovered via sales - restocked - repaid)
+      const cashInLoanBox = roundCurrency(
+        Math.max(0, remainingLoanToRepay - currentStockValuationAtCost)
+      );
+      const repaymentProgressPct =
+        loan.principal_amount > 0
+          ? Math.min(100, Math.round((amountRepaid / loan.principal_amount) * 1000) / 10)
+          : 0;
+
       return {
         loanAccount: loan,
         linkedProductsCount: rowsForLoan.length,
@@ -529,6 +615,9 @@ export class LoanAccountService {
         unallocatedLoanBalance: roundCurrency(
           Math.max(0, loan.principal_amount - totalPurchasedFromLoan)
         ),
+        cashInLoanBox,
+        totalCapitalPool: remainingLoanToRepay,
+        repaymentProgressPct,
         currentStockValuationAtCost,
         currentStockValuationAtRetail,
         totalSalesRevenue,
@@ -537,9 +626,7 @@ export class LoanAccountService {
         todaySalesRevenue,
         todayPrincipalToSetAside,
         todayProfitEarned,
-        remainingLoanToRepay: roundCurrency(
-          Math.max(0, loan.principal_amount - (loan.amount_repaid || 0))
-        ),
+        remainingLoanToRepay,
       };
     });
 
@@ -603,6 +690,15 @@ export class LoanAccountService {
       ),
       totalStockRemainingAtCost: roundCurrency(
         productRows.reduce((s, r) => s + r.currentStockCostValuation, 0)
+      ),
+      totalLoanCashInBox: roundCurrency(
+        loanAccounts.reduce((s, l) => s + l.cashInLoanBox, 0)
+      ),
+      totalAmountRepaid: roundCurrency(
+        filteredLoans.reduce((s, l) => s + (l.amount_repaid || 0), 0)
+      ),
+      totalRemainingToRepay: roundCurrency(
+        loanAccounts.reduce((s, l) => s + l.remainingLoanToRepay, 0)
       ),
       totalSalesRevenue: roundCurrency(productRows.reduce((s, r) => s + r.totalSalesRevenue, 0)),
       totalPrincipalRecoveredFromSales: roundCurrency(

@@ -2205,6 +2205,10 @@ class CloudSyncService {
               }
             }
 
+            const storedPriority =
+              typeof localStorage !== 'undefined'
+                ? localStorage.getItem(`kirana_loan_sale_priority_${l.id}`)
+                : null;
             const loanRecord: LoanAccount = {
               id: l.id,
               shop_id: l.shop_id || shopId,
@@ -2215,6 +2219,10 @@ class CloudSyncService {
               interest_rate_pct: Number(l.interest_rate_pct ?? 0),
               emi_or_daily_target: Number(l.emi_or_daily_target ?? 0),
               amount_repaid: Number(l.amount_repaid ?? 0),
+              stock_sale_priority:
+                l.stock_sale_priority ||
+                existingLoan?.stock_sale_priority ||
+                (storedPriority === 'LOAN_STOCK_FIRST' ? 'LOAN_STOCK_FIRST' : 'OWN_STOCK_FIRST'),
               is_active: l.status !== 'CLOSED' && l.status !== 'DEFAULTED',
               status: l.status || 'ACTIVE',
               notes: l.notes || undefined,

@@ -1,8 +1,9 @@
 import React, { useState, useEffect } from 'react';
-import { ShopProfile, SalesInvoice, PaymentMode, Customer, SaleItem, Product } from '../../types';
+import { ShopProfile, SalesInvoice, PaymentMode, Customer, SaleItem, Product, LoanAccount, LoanStockSalePriority } from '../../types';
 import { db } from '../../db/db';
 import { ReportsService, DateFilterRange } from '../../services/reportsService';
-import { LoanAccountService, LoanInventoryReportData } from '../../services/loanAccountService';
+import { LoanAccountService, LoanInventoryReportData, LoanAccountSummaryRow } from '../../services/loanAccountService';
+import { SecurityAuditService } from '../../services/securityAuditService';
 import { GallaService } from '../../services/gallaService';
 import { ReceiptModal } from '../pos/ReceiptModal';
 import { SalesReturnModal } from '../pos/SalesReturnModal';
@@ -44,6 +45,9 @@ import {
   Sparkles,
   Coins,
   HeartHandshake,
+  Edit3,
+  ShieldAlert,
+  Lock,
 } from 'lucide-react';
 
 interface ReportsViewProps {
@@ -120,6 +124,34 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ shopProfile, onDataCha
   const [newLoanTitle, setNewLoanTitle] = useState<string>('');
   const [newLoanLender, setNewLoanLender] = useState<string>('');
   const [newLoanAmount, setNewLoanAmount] = useState<number>(0);
+  const [newLoanEmi, setNewLoanEmi] = useState<number>(0);
+  const [newLoanInterest, setNewLoanInterest] = useState<number>(0);
+  const [newLoanPriority, setNewLoanPriority] = useState<LoanStockSalePriority>('OWN_STOCK_FIRST');
+
+  // Edit Loan Account Modal State
+  const [editingLoan, setEditingLoan] = useState<LoanAccount | null>(null);
+  const [editLoanName, setEditLoanName] = useState<string>('');
+  const [editLoanLender, setEditLoanLender] = useState<string>('');
+  const [editLoanPrincipal, setEditLoanPrincipal] = useState<number>(0);
+  const [editLoanEmi, setEditLoanEmi] = useState<number>(0);
+  const [editLoanInterest, setEditLoanInterest] = useState<number>(0);
+  const [editLoanRepaid, setEditLoanRepaid] = useState<number>(0);
+  const [editLoanPriority, setEditLoanPriority] = useState<LoanStockSalePriority>('OWN_STOCK_FIRST');
+  const [editLoanNotes, setEditLoanNotes] = useState<string>('');
+  const [isSavingEditLoan, setIsSavingEditLoan] = useState<boolean>(false);
+  const [editLoanError, setEditLoanError] = useState<string | null>(null);
+
+  // Pay EMI / Custom Repayment Modal State
+  const [repayLoanTarget, setRepayLoanTarget] = useState<LoanAccountSummaryRow | null>(null);
+  const [repayAmount, setRepayAmount] = useState<number>(0);
+  const [isRecordingRepay, setIsRecordingRepay] = useState<boolean>(false);
+  const [repayError, setRepayError] = useState<string | null>(null);
+
+  // Owner PIN Authentication Modal for Loan Deletion
+  const [deleteLoanAuthTarget, setDeleteLoanAuthTarget] = useState<LoanAccount | null>(null);
+  const [deleteLoanPin, setDeleteLoanPin] = useState<string>('');
+  const [deleteLoanPinError, setDeleteLoanPinError] = useState<string | null>(null);
+  const [isDeletingLoan, setIsDeletingLoan] = useState<boolean>(false);
 
   // Invoices Multi-Select & Actions
   const [selectedInvoiceIds, setSelectedInvoiceIds] = useState<Set<string>>(new Set());
@@ -1819,7 +1851,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ shopProfile, onDataCha
               <div className="text-xs font-bold text-purple-900 dark:text-purple-300">
                 Create New Loan Account / Credit Line
               </div>
-              <div className="grid grid-cols-1 sm:grid-cols-4 gap-2.5">
+              <div className="grid grid-cols-1 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
                 <input
                   type="text"
                   data-testid="report-new-loan-name"
@@ -1842,9 +1874,28 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ shopProfile, onDataCha
                   data-testid="report-new-loan-amount"
                   value={newLoanAmount || ''}
                   onChange={(e) => setNewLoanAmount(parseFloat(e.target.value) || 0)}
-                  placeholder="Sanctioned Loan Amount (₹) *"
+                  placeholder="Sanctioned Loan (₹) *"
                   className="px-3 py-2 border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 rounded-xl text-xs font-bold text-slate-900 dark:text-white"
                 />
+                <input
+                  type="number"
+                  min="0"
+                  data-testid="report-new-loan-emi"
+                  value={newLoanEmi || ''}
+                  onChange={(e) => setNewLoanEmi(parseFloat(e.target.value) || 0)}
+                  placeholder="Monthly EMI Target (₹)"
+                  className="px-3 py-2 border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 rounded-xl text-xs text-slate-900 dark:text-white"
+                />
+                <select
+                  data-testid="report-new-loan-priority"
+                  value={newLoanPriority}
+                  onChange={(e) => setNewLoanPriority(e.target.value as LoanStockSalePriority)}
+                  className="px-3 py-2 border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 rounded-xl text-xs font-semibold text-slate-900 dark:text-white"
+                  title="Which stock sells first when billing?"
+                >
+                  <option value="OWN_STOCK_FIRST">Priority: Own Stock First</option>
+                  <option value="LOAN_STOCK_FIRST">Priority: Loan Stock First</option>
+                </select>
                 <button
                   type="button"
                   data-testid="report-save-loan-btn"
@@ -1857,10 +1908,16 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ shopProfile, onDataCha
                       name: newLoanTitle.trim(),
                       lender_name: newLoanLender.trim() || 'Bank / Lender',
                       principal_amount: newLoanAmount,
+                      emi_or_daily_target: newLoanEmi || 0,
+                      interest_rate_pct: newLoanInterest || 0,
+                      stock_sale_priority: newLoanPriority,
                     });
                     setNewLoanTitle('');
                     setNewLoanLender('');
                     setNewLoanAmount(0);
+                    setNewLoanEmi(0);
+                    setNewLoanInterest(0);
+                    setNewLoanPriority('OWN_STOCK_FIRST');
                     setShowAddLoanForm(false);
                     await loadAllReports();
                   }}
@@ -1966,6 +2023,21 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ shopProfile, onDataCha
 
           {/* 1. Loan Account-Wise Summary & Daily Set-Aside Repayment Tracker */}
           {loanReportData.loanAccounts.length > 0 && (
+            <div className="bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-800 rounded-2xl p-3.5 text-xs text-indigo-950 dark:text-indigo-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div>
+                <strong>🔄 Rotating Loan Capital &amp; Monthly EMI Formula:</strong>{' '}
+                <span>
+                  <strong>Loan Cash Box</strong> ({formatINR(loanReportData.totals.totalLoanCashInBox)}) +{' '}
+                  <strong>Unsold Loan Stock</strong> ({formatINR(loanReportData.totals.totalStockRemainingAtCost)}) ={' '}
+                  <strong>Fixed Remaining Target</strong> ({formatINR(loanReportData.totals.totalRemainingToRepay)}).
+                  When loan stock sells out and you restock using that recovered money, select{' '}
+                  <strong>Yes (From Loan Amount)</strong> in Restock — your Loan Cash Box moves into Stock while your EMI target stays exact.
+                </span>
+              </div>
+            </div>
+          )}
+
+          {loanReportData.loanAccounts.length > 0 && (
             <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-2xs overflow-hidden">
               <div className="px-4 py-3 bg-slate-50 dark:bg-slate-800/60 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
                 <h4 className="text-xs font-bold text-slate-800 dark:text-slate-200 uppercase">
@@ -1976,84 +2048,157 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ shopProfile, onDataCha
                 <table className="w-full text-left text-xs">
                   <thead className="bg-slate-50/50 dark:bg-slate-800/40 border-b border-slate-200 dark:border-slate-800 text-slate-500 uppercase font-semibold">
                     <tr>
-                      <th className="p-3">Loan Account &amp; Lender</th>
-                      <th className="p-3 text-right">Sanctioned Loan</th>
-                      <th className="p-3 text-right">Material Purchased</th>
-                      <th className="p-3 text-right">Stock Remaining</th>
+                      <th className="p-3">Loan Account &amp; Sale Priority</th>
+                      <th className="p-3 text-right">Sanctioned / Remaining</th>
+                      <th className="p-3 text-right">Loan Cash Box</th>
+                      <th className="p-3 text-right">Stock Left (Cost)</th>
                       <th className="p-3 text-right">Sales Revenue</th>
                       <th className="p-3 text-right">Principal Recovered</th>
                       <th className="p-3 text-right">Net Profit</th>
                       <th className="p-3 text-right">Today Separate (COGS)</th>
-                      <th className="p-3 text-center">Set Aside / Repay</th>
+                      <th className="p-3 text-center">EMI / Edit / Delete</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                    {loanReportData.loanAccounts.map((acc) => (
-                      <tr key={acc.loanAccount.id} className="hover:bg-slate-50/50 dark:hover:bg-slate-800/40">
-                        <td className="p-3">
-                          <div className="font-bold text-slate-900 dark:text-white">{acc.loanAccount.name}</div>
-                          <div className="text-[10px] text-slate-500">
-                            {acc.loanAccount.lender_name} • {acc.linkedProductsCount} Products
-                          </div>
-                        </td>
-                        <td className="p-3 text-right font-bold text-slate-800 dark:text-slate-200">
-                          {formatINR(acc.loanAccount.principal_amount)}
-                        </td>
-                        <td className="p-3 text-right font-medium text-purple-700 dark:text-purple-300">
-                          {formatINR(acc.totalPurchasedFromLoan)}
-                        </td>
-                        <td className="p-3 text-right text-slate-600 dark:text-slate-400">
-                          {formatINR(acc.currentStockValuationAtCost)}
-                        </td>
-                        <td className="p-3 text-right font-bold text-slate-900 dark:text-white">
-                          {formatINR(acc.totalSalesRevenue)}
-                        </td>
-                        <td className="p-3 text-right font-semibold text-blue-700 dark:text-blue-400">
-                          {formatINR(acc.totalPrincipalRecoveredViaSales)}
-                        </td>
-                        <td className="p-3 text-right font-bold text-emerald-600 dark:text-emerald-400">
-                          {formatINR(acc.totalNetProfitGenerated)}
-                        </td>
-                        <td className="p-3 text-right font-extrabold text-purple-700 dark:text-purple-300">
-                          {formatINR(acc.todayPrincipalToSetAside)}
-                        </td>
-                        <td className="p-3 text-center">
-                          <div className="flex flex-col items-center gap-1">
-                            <span className="text-[10px] text-slate-500">
-                              Repaid: {formatINR(acc.loanAccount.amount_repaid || 0)}
+                    {loanReportData.loanAccounts.map((acc) => {
+                      const priority = acc.loanAccount.stock_sale_priority || 'OWN_STOCK_FIRST';
+                      return (
+                        <tr key={acc.loanAccount.id} className="hover:bg-slate-50/50 dark:hover:bg-slate-800/40">
+                          <td className="p-3">
+                            <div className="font-bold text-slate-900 dark:text-white">{acc.loanAccount.name}</div>
+                            <div className="text-[10px] text-slate-500">
+                              {acc.loanAccount.lender_name} • {acc.linkedProductsCount} Products
+                              {acc.loanAccount.emi_or_daily_target ? ` • EMI: ${formatINR(acc.loanAccount.emi_or_daily_target)}/mo` : ''}
+                            </div>
+                            <span
+                              className={`inline-block mt-1 px-2 py-0.5 rounded-full text-[9px] font-bold ${
+                                priority === 'LOAN_STOCK_FIRST'
+                                  ? 'bg-purple-100 dark:bg-purple-900/50 text-purple-800 dark:text-purple-200'
+                                  : 'bg-emerald-100 dark:bg-emerald-900/40 text-emerald-800 dark:text-emerald-300'
+                              }`}
+                            >
+                              {priority === 'LOAN_STOCK_FIRST' ? '⚡ Loan Stock Sells First' : '🛡️ Own Stock Sells First'}
                             </span>
-                            {acc.todayPrincipalToSetAside > 0 && (
+                          </td>
+                          <td className="p-3 text-right">
+                            <div className="font-bold text-slate-800 dark:text-slate-200">
+                              {formatINR(acc.loanAccount.principal_amount)}
+                            </div>
+                            <div className="text-[10px] font-semibold text-amber-600 dark:text-amber-400">
+                              Left: {formatINR(acc.remainingLoanToRepay)}
+                            </div>
+                            <div className="w-20 ml-auto mt-1 h-1.5 bg-slate-200 dark:bg-slate-700 rounded-full overflow-hidden">
+                              <div
+                                className="h-full bg-emerald-500 rounded-full"
+                                style={{ width: `${acc.repaymentProgressPct}%` }}
+                              />
+                            </div>
+                          </td>
+                          <td className="p-3 text-right">
+                            <div className="font-bold text-indigo-700 dark:text-indigo-300">
+                              {formatINR(acc.cashInLoanBox)}
+                            </div>
+                            <div className="text-[9px] text-slate-400">
+                              Ready to Restock / EMI
+                            </div>
+                          </td>
+                          <td className="p-3 text-right text-slate-600 dark:text-slate-400">
+                            <div>{formatINR(acc.currentStockValuationAtCost)}</div>
+                            <div className="text-[9px] text-slate-400">
+                              Bought: {formatINR(acc.totalPurchasedFromLoan)}
+                            </div>
+                          </td>
+                          <td className="p-3 text-right font-bold text-slate-900 dark:text-white">
+                            {formatINR(acc.totalSalesRevenue)}
+                          </td>
+                          <td className="p-3 text-right font-semibold text-blue-700 dark:text-blue-400">
+                            {formatINR(acc.totalPrincipalRecoveredViaSales)}
+                          </td>
+                          <td className="p-3 text-right font-bold text-emerald-600 dark:text-emerald-400">
+                            {formatINR(acc.totalNetProfitGenerated)}
+                          </td>
+                          <td className="p-3 text-right font-extrabold text-purple-700 dark:text-purple-300">
+                            {formatINR(acc.todayPrincipalToSetAside)}
+                          </td>
+                          <td className="p-3 text-center">
+                            <div className="flex flex-col items-center gap-1.5">
+                              <span className="text-[10px] text-slate-500">
+                                Repaid: {formatINR(acc.loanAccount.amount_repaid || 0)} ({acc.repaymentProgressPct}%)
+                              </span>
+                              <div className="flex flex-wrap items-center justify-center gap-1">
+                                <button
+                                  type="button"
+                                  data-testid={`pay-emi-btn-${acc.loanAccount.id}`}
+                                  onClick={() => {
+                                    setRepayLoanTarget(acc);
+                                    setRepayAmount(
+                                      acc.loanAccount.emi_or_daily_target && acc.loanAccount.emi_or_daily_target > 0
+                                        ? acc.loanAccount.emi_or_daily_target
+                                        : acc.todayPrincipalToSetAside > 0
+                                        ? acc.todayPrincipalToSetAside
+                                        : 0
+                                    );
+                                    setRepayError(null);
+                                  }}
+                                  className="px-2 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-[10px] font-bold transition"
+                                >
+                                  Pay EMI / Repay
+                                </button>
+                                <button
+                                  type="button"
+                                  data-testid={`edit-loan-btn-${acc.loanAccount.id}`}
+                                  onClick={() => {
+                                    setEditingLoan(acc.loanAccount);
+                                    setEditLoanName(acc.loanAccount.name);
+                                    setEditLoanLender(acc.loanAccount.lender_name);
+                                    setEditLoanPrincipal(acc.loanAccount.principal_amount);
+                                    setEditLoanEmi(acc.loanAccount.emi_or_daily_target || 0);
+                                    setEditLoanInterest(acc.loanAccount.interest_rate_pct || 0);
+                                    setEditLoanRepaid(acc.loanAccount.amount_repaid || 0);
+                                    setEditLoanPriority(acc.loanAccount.stock_sale_priority || 'OWN_STOCK_FIRST');
+                                    setEditLoanNotes(acc.loanAccount.notes || '');
+                                    setEditLoanError(null);
+                                  }}
+                                  className="px-2 py-1 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-lg text-[10px] font-bold flex items-center gap-1 transition"
+                                >
+                                  <Edit3 className="w-3 h-3" />
+                                  <span>Edit</span>
+                                </button>
+                              </div>
+                              {acc.todayPrincipalToSetAside > 0 && (
+                                <button
+                                  type="button"
+                                  data-testid={`set-aside-today-btn-${acc.loanAccount.id}`}
+                                  onClick={async () => {
+                                    await LoanAccountService.recordRepayment(
+                                      acc.loanAccount.id,
+                                      acc.todayPrincipalToSetAside
+                                    );
+                                    await loadAllReports();
+                                  }}
+                                  className="px-2 py-1 bg-purple-700 hover:bg-purple-800 text-white rounded-lg text-[10px] font-bold transition"
+                                >
+                                  + Set Aside Today ({formatINR(acc.todayPrincipalToSetAside)})
+                                </button>
+                              )}
                               <button
                                 type="button"
-                                data-testid={`set-aside-today-btn-${acc.loanAccount.id}`}
-                                onClick={async () => {
-                                  await LoanAccountService.recordRepayment(
-                                    acc.loanAccount.id,
-                                    acc.todayPrincipalToSetAside
-                                  );
-                                  await loadAllReports();
+                                data-testid={`delete-loan-btn-${acc.loanAccount.id}`}
+                                onClick={() => {
+                                  setDeleteLoanAuthTarget(acc.loanAccount);
+                                  setDeleteLoanPin('');
+                                  setDeleteLoanPinError(null);
                                 }}
-                                className="px-2 py-1 bg-purple-700 hover:bg-purple-800 text-white rounded-lg text-[10px] font-bold transition"
+                                className="px-2 py-0.5 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded text-[10px] font-semibold transition flex items-center gap-1"
                               >
-                                + Set Aside Today ({formatINR(acc.todayPrincipalToSetAside)})
+                                <Lock className="w-2.5 h-2.5" />
+                                <span>Delete Loan</span>
                               </button>
-                            )}
-                            <button
-                              type="button"
-                              data-testid={`delete-loan-btn-${acc.loanAccount.id}`}
-                              onClick={async () => {
-                                if (!window.confirm(`Delete loan account "${acc.loanAccount.name}"?`)) return;
-                                await LoanAccountService.delete(acc.loanAccount.id);
-                                await loadAllReports();
-                              }}
-                              className="px-2 py-0.5 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded text-[10px] font-semibold transition"
-                            >
-                              Delete Loan
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                    ))}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -2408,6 +2553,410 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ shopProfile, onDataCha
           if (onDataChanged) onDataChanged();
         }}
       />
+
+      {/* Edit Loan Account Modal */}
+      {editingLoan && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div
+            data-testid="edit-loan-modal"
+            className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-2xl shadow-2xl max-w-lg w-full overflow-hidden"
+          >
+            <div className="px-5 py-4 bg-purple-50 dark:bg-purple-950/40 border-b border-purple-200 dark:border-purple-800 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Edit3 className="w-4 h-4 text-purple-700 dark:text-purple-400" />
+                <h3 className="text-sm font-extrabold text-slate-900 dark:text-white">
+                  Edit Loan Account &amp; Stock Sale Priority
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditingLoan(null)}
+                className="p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 rounded-lg"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 space-y-3 text-xs">
+              {editLoanError && (
+                <div className="p-2.5 bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 rounded-xl text-rose-700 dark:text-rose-300 font-semibold">
+                  {editLoanError}
+                </div>
+              )}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-400 mb-1">
+                    Loan Title *
+                  </label>
+                  <input
+                    type="text"
+                    data-testid="edit-loan-name-input"
+                    value={editLoanName}
+                    onChange={(e) => setEditLoanName(e.target.value)}
+                    className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 rounded-xl text-slate-900 dark:text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-400 mb-1">
+                    Bank / Lender Name
+                  </label>
+                  <input
+                    type="text"
+                    data-testid="edit-loan-lender-input"
+                    value={editLoanLender}
+                    onChange={(e) => setEditLoanLender(e.target.value)}
+                    className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 rounded-xl text-slate-900 dark:text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-400 mb-1">
+                    Sanctioned Principal (₹) *
+                  </label>
+                  <input
+                    type="number"
+                    min="1"
+                    data-testid="edit-loan-principal-input"
+                    value={editLoanPrincipal || ''}
+                    onChange={(e) => setEditLoanPrincipal(parseFloat(e.target.value) || 0)}
+                    className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 rounded-xl font-bold text-slate-900 dark:text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-400 mb-1">
+                    Monthly EMI Target (₹)
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    data-testid="edit-loan-emi-input"
+                    value={editLoanEmi || ''}
+                    onChange={(e) => setEditLoanEmi(parseFloat(e.target.value) || 0)}
+                    className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 rounded-xl text-slate-900 dark:text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-400 mb-1">
+                    Interest Rate (% p.a.)
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    step="0.1"
+                    value={editLoanInterest || ''}
+                    onChange={(e) => setEditLoanInterest(parseFloat(e.target.value) || 0)}
+                    className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 rounded-xl text-slate-900 dark:text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-400 mb-1">
+                    Total Repaid So Far (₹)
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    data-testid="edit-loan-repaid-input"
+                    value={editLoanRepaid}
+                    onChange={(e) => setEditLoanRepaid(parseFloat(e.target.value) || 0)}
+                    className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 rounded-xl text-slate-900 dark:text-white"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-400 mb-1">
+                  POS Billing Stock Sale Priority
+                </label>
+                <select
+                  data-testid="edit-loan-priority-select"
+                  value={editLoanPriority}
+                  onChange={(e) => setEditLoanPriority(e.target.value as LoanStockSalePriority)}
+                  className="w-full px-3 py-2 border border-purple-300 dark:border-purple-700 bg-purple-50/50 dark:bg-slate-800 rounded-xl font-bold text-slate-900 dark:text-white"
+                >
+                  <option value="OWN_STOCK_FIRST">
+                    Existing / Own Stock Sells First, then Loan Stock (Recommended)
+                  </option>
+                  <option value="LOAN_STOCK_FIRST">
+                    Loan Stock Sells First (Recover EMI Capital Faster), then Own Stock
+                  </option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-400 mb-1">
+                  Notes / EMI Due Date Reminder
+                </label>
+                <input
+                  type="text"
+                  value={editLoanNotes}
+                  onChange={(e) => setEditLoanNotes(e.target.value)}
+                  placeholder="e.g. EMI ₹5,000 due on 5th of every month"
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 rounded-xl text-slate-900 dark:text-white"
+                />
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setEditingLoan(null)}
+                  className="px-4 py-2 bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 rounded-xl font-bold"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  data-testid="save-edit-loan-btn"
+                  disabled={isSavingEditLoan}
+                  onClick={async () => {
+                    if (!editLoanName.trim() || editLoanPrincipal <= 0) {
+                      setEditLoanError('Loan Title and Principal (> ₹0) are required.');
+                      return;
+                    }
+                    setIsSavingEditLoan(true);
+                    setEditLoanError(null);
+                    try {
+                      await LoanAccountService.update(editingLoan.id, {
+                        name: editLoanName.trim(),
+                        lender_name: editLoanLender.trim() || 'Bank / Lender',
+                        principal_amount: editLoanPrincipal,
+                        emi_or_daily_target: editLoanEmi,
+                        interest_rate_pct: editLoanInterest,
+                        amount_repaid: editLoanRepaid,
+                        stock_sale_priority: editLoanPriority,
+                        notes: editLoanNotes,
+                      });
+                      setEditingLoan(null);
+                      await loadAllReports();
+                    } catch (err) {
+                      setEditLoanError(err instanceof Error ? err.message : 'Failed to update loan account');
+                    } finally {
+                      setIsSavingEditLoan(false);
+                    }
+                  }}
+                  className="px-4 py-2 bg-purple-700 hover:bg-purple-800 text-white rounded-xl font-bold transition disabled:opacity-50"
+                >
+                  {isSavingEditLoan ? 'Saving...' : 'Save Changes'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Pay EMI / Record Custom Loan Repayment Modal */}
+      {repayLoanTarget && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div
+            data-testid="pay-emi-modal"
+            className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-2xl shadow-2xl max-w-md w-full overflow-hidden"
+          >
+            <div className="px-5 py-4 bg-emerald-50 dark:bg-emerald-950/40 border-b border-emerald-200 dark:border-emerald-800 flex items-center justify-between">
+              <h3 className="text-sm font-extrabold text-slate-900 dark:text-white">
+                Pay Monthly EMI / Record Repayment
+              </h3>
+              <button
+                type="button"
+                onClick={() => setRepayLoanTarget(null)}
+                className="p-1 text-slate-400 hover:text-slate-600 rounded-lg"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 space-y-3 text-xs">
+              <div className="p-3 bg-slate-50 dark:bg-slate-800/70 rounded-xl space-y-1">
+                <div className="font-bold text-slate-900 dark:text-white">{repayLoanTarget.loanAccount.name}</div>
+                <div className="flex justify-between text-slate-600 dark:text-slate-300">
+                  <span>Cash in Loan Box:</span>
+                  <strong className="text-indigo-700 dark:text-indigo-300">{formatINR(repayLoanTarget.cashInLoanBox)}</strong>
+                </div>
+                <div className="flex justify-between text-slate-600 dark:text-slate-300">
+                  <span>Remaining Loan Target:</span>
+                  <strong className="text-amber-600 dark:text-amber-400">{formatINR(repayLoanTarget.remainingLoanToRepay)}</strong>
+                </div>
+              </div>
+
+              {repayError && (
+                <div className="p-2.5 bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 rounded-xl text-rose-700 dark:text-rose-300 font-semibold">
+                  {repayError}
+                </div>
+              )}
+
+              <div>
+                <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-400 mb-1">
+                  EMI / Repayment Amount (₹) *
+                </label>
+                <input
+                  type="number"
+                  min="1"
+                  data-testid="pay-emi-amount-input"
+                  value={repayAmount || ''}
+                  onChange={(e) => setRepayAmount(parseFloat(e.target.value) || 0)}
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 rounded-xl text-sm font-bold text-slate-900 dark:text-white"
+                  autoFocus
+                />
+                <div className="flex flex-wrap gap-1.5 mt-2">
+                  {repayLoanTarget.loanAccount.emi_or_daily_target && repayLoanTarget.loanAccount.emi_or_daily_target > 0 ? (
+                    <button
+                      type="button"
+                      onClick={() => setRepayAmount(repayLoanTarget.loanAccount.emi_or_daily_target || 0)}
+                      className="px-2 py-1 bg-emerald-100 dark:bg-emerald-900/40 text-emerald-800 dark:text-emerald-300 rounded-lg text-[10px] font-bold"
+                    >
+                      Monthly EMI ({formatINR(repayLoanTarget.loanAccount.emi_or_daily_target)})
+                    </button>
+                  ) : null}
+                  {repayLoanTarget.todayPrincipalToSetAside > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setRepayAmount(repayLoanTarget.todayPrincipalToSetAside)}
+                      className="px-2 py-1 bg-purple-100 dark:bg-purple-900/40 text-purple-800 dark:text-purple-300 rounded-lg text-[10px] font-bold"
+                    >
+                      Today&apos;s COGS ({formatINR(repayLoanTarget.todayPrincipalToSetAside)})
+                    </button>
+                  )}
+                  {repayLoanTarget.cashInLoanBox > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setRepayAmount(repayLoanTarget.cashInLoanBox)}
+                      className="px-2 py-1 bg-indigo-100 dark:bg-indigo-900/40 text-indigo-800 dark:text-indigo-300 rounded-lg text-[10px] font-bold"
+                    >
+                      Full Loan Box ({formatINR(repayLoanTarget.cashInLoanBox)})
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setRepayLoanTarget(null)}
+                  className="px-4 py-2 bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 rounded-xl font-bold"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  data-testid="confirm-pay-emi-btn"
+                  disabled={isRecordingRepay}
+                  onClick={async () => {
+                    if (!repayAmount || repayAmount <= 0) {
+                      setRepayError('Enter a valid repayment amount (> ₹0).');
+                      return;
+                    }
+                    setIsRecordingRepay(true);
+                    setRepayError(null);
+                    try {
+                      await LoanAccountService.recordRepayment(repayLoanTarget.loanAccount.id, repayAmount);
+                      setRepayLoanTarget(null);
+                      await loadAllReports();
+                    } catch (err) {
+                      setRepayError(err instanceof Error ? err.message : 'Failed to record repayment');
+                    } finally {
+                      setIsRecordingRepay(false);
+                    }
+                  }}
+                  className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl font-bold transition disabled:opacity-50"
+                >
+                  {isRecordingRepay ? 'Recording...' : 'Confirm Repayment'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Owner Security PIN Authentication Modal for Loan Account Deletion */}
+      {deleteLoanAuthTarget && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div
+            data-testid="delete-loan-pin-modal"
+            className="bg-white dark:bg-slate-900 border border-rose-200 dark:border-rose-800 rounded-2xl shadow-2xl max-w-sm w-full overflow-hidden"
+          >
+            <div className="px-5 py-4 bg-rose-50 dark:bg-rose-950/50 border-b border-rose-200 dark:border-rose-800 flex items-center gap-2.5">
+              <ShieldAlert className="w-5 h-5 text-rose-600 dark:text-rose-400" />
+              <div>
+                <h3 className="text-sm font-extrabold text-slate-900 dark:text-white">
+                  Delete Loan Account?
+                </h3>
+                <p className="text-[11px] text-rose-700 dark:text-rose-300">
+                  Owner PIN required to prevent accidental deletion
+                </p>
+              </div>
+            </div>
+            <div className="p-5 space-y-3 text-xs">
+              <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
+                You are permanently deleting <strong>{deleteLoanAuthTarget.name}</strong> ({deleteLoanAuthTarget.lender_name}). Linked products will be unlinked from this loan.
+              </p>
+
+              <div>
+                <label className="block text-[11px] font-bold text-slate-700 dark:text-slate-300 mb-1">
+                  Enter Owner Security PIN (Default: 1234)
+                </label>
+                <input
+                  type="password"
+                  inputMode="numeric"
+                  maxLength={8}
+                  data-testid="delete-loan-pin-input"
+                  value={deleteLoanPin}
+                  onChange={(e) => {
+                    setDeleteLoanPin(e.target.value);
+                    setDeleteLoanPinError(null);
+                  }}
+                  placeholder="Enter Owner PIN"
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 rounded-xl text-sm font-bold tracking-widest text-slate-900 dark:text-white"
+                  autoFocus
+                />
+                {deleteLoanPinError && (
+                  <p className="text-[11px] font-semibold text-rose-600 dark:text-rose-400 mt-1">
+                    {deleteLoanPinError}
+                  </p>
+                )}
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDeleteLoanAuthTarget(null);
+                    setDeleteLoanPin('');
+                    setDeleteLoanPinError(null);
+                  }}
+                  className="px-4 py-2 bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 rounded-xl font-bold"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  data-testid="confirm-delete-loan-pin-btn"
+                  disabled={isDeletingLoan || !deleteLoanPin.trim()}
+                  onClick={async () => {
+                    setIsDeletingLoan(true);
+                    setDeleteLoanPinError(null);
+                    try {
+                      const authRes = await SecurityAuditService.verifyManagerPin(deleteLoanPin.trim(), {
+                        actionSummary: `Authorized permanent deletion of loan account: ${deleteLoanAuthTarget.name}`,
+                      });
+                      if (!authRes.valid) {
+                        setDeleteLoanPinError(authRes.message || 'Invalid Owner Security PIN.');
+                        setIsDeletingLoan(false);
+                        return;
+                      }
+                      await LoanAccountService.delete(deleteLoanAuthTarget.id);
+                      setDeleteLoanAuthTarget(null);
+                      setDeleteLoanPin('');
+                      await loadAllReports();
+                    } catch (err) {
+                      setDeleteLoanPinError(err instanceof Error ? err.message : 'Failed to delete loan account');
+                    } finally {
+                      setIsDeletingLoan(false);
+                    }
+                  }}
+                  className="px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-xl font-bold transition disabled:opacity-50"
+                >
+                  {isDeletingLoan ? 'Deleting...' : 'Verify & Delete'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

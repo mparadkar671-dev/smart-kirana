@@ -1,6 +1,6 @@
 import React from 'react';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { db } from '../db/db';
 import { LoanAccountService } from '../services/loanAccountService';
 import { InventoryService } from '../services/inventoryService';
@@ -442,5 +442,148 @@ describe('Loan-Funded Stock Purchase, Sales, P&L & Daily Money Set-Aside Suite',
     expect(syncedLot?.loan_account_id).toBe('loan-ws-1');
     expect(syncedAlloc?.revenue_amount).toBe(250);
     expect(syncedAlloc?.cogs_amount).toBe(200);
+  });
+
+  it('6. Edit Loan Sale Priority (LOAN_STOCK_FIRST vs OWN_STOCK_FIRST), Rotating Capital Cash Box, and Monthly EMI Repayment', async () => {
+    const loan = await LoanAccountService.create({
+      name: 'EMI Working Capital Loan',
+      lender_name: 'HDFC Bank',
+      principal_amount: 10000,
+      emi_or_daily_target: 2000,
+      stock_sale_priority: 'LOAN_STOCK_FIRST',
+    });
+
+    // Product starts with 10 units of OWN_CAPITAL stock at ₹50
+    const prod = await InventoryService.createProduct({
+      name: 'Fortune Oil 1L',
+      short_code: 'FO1',
+      category: 'Oils & Ghee',
+      unit_type: 'PCS',
+      purchase_price: 50,
+      selling_price: 100,
+      mrp: 110,
+      current_stock: 10,
+      low_stock_threshold: 2,
+      is_quick_tap: true,
+    });
+
+    // Restock +10 units funded by Loan at ₹60 (total loan stock = ₹600)
+    const restocked = await InventoryService.restock({
+      productId: prod.id,
+      qty: 10,
+      unitCost: 60,
+      loanAccountId: loan.id,
+      reasonType: 'PURCHASE_IN',
+    });
+
+    // Sell 4 units -> because priority is LOAN_STOCK_FIRST, all 4 units come from LOAN lot!
+    await BillingService.executeCheckout({
+      customerId: WALK_IN_CUSTOMER_ID,
+      items: [
+        {
+          product: restocked.product,
+          qty: 4,
+          unit_selling_price: 100,
+          unit_purchase_cost: 60,
+          line_total: 400,
+        },
+      ],
+      subtotalAmount: 400,
+      discountRoundoff: 0,
+      paymentMode: 'CASH',
+      amountPaidNow: 400,
+      udhariAdded: 0,
+    });
+
+    const reportAfterSale = await LoanAccountService.getLoanFundedInventoryReport({ loanAccountId: loan.id });
+    expect(reportAfterSale.productRows[0].currentStock).toBe(6); // 10 - 4
+    expect(reportAfterSale.totals.totalPrincipalRecoveredFromSales).toBe(240); // 4 * 60
+    expect(reportAfterSale.loanAccounts[0].currentStockValuationAtCost).toBe(360); // 6 * 60
+    // Cash in Loan Box = 10000 - 360 - 0 = 9640
+    expect(reportAfterSale.loanAccounts[0].cashInLoanBox).toBe(9640);
+
+    // Pay Monthly EMI ₹2000 & switch priority to OWN_STOCK_FIRST via update()
+    await LoanAccountService.recordRepayment(loan.id, 2000);
+    await LoanAccountService.update(loan.id, { stock_sale_priority: 'OWN_STOCK_FIRST' });
+
+    const reportAfterEmi = await LoanAccountService.getLoanFundedInventoryReport({ loanAccountId: loan.id });
+    expect(reportAfterEmi.loanAccounts[0].remainingLoanToRepay).toBe(8000);
+    expect(reportAfterEmi.loanAccounts[0].cashInLoanBox).toBe(7640); // 8000 - 360
+    expect(reportAfterEmi.loanAccounts[0].loanAccount.stock_sale_priority).toBe('OWN_STOCK_FIRST');
+
+    // Next sale of 3 units MUST now come from OWN_CAPITAL lot first!
+    const refreshedProd = (await db.products.get(prod.id))!;
+    await BillingService.executeCheckout({
+      customerId: WALK_IN_CUSTOMER_ID,
+      items: [
+        {
+          product: refreshedProd,
+          qty: 3,
+          unit_selling_price: 100,
+          unit_purchase_cost: 50,
+          line_total: 300,
+        },
+      ],
+      subtotalAmount: 300,
+      discountRoundoff: 0,
+      paymentMode: 'CASH',
+      amountPaidNow: 300,
+      udhariAdded: 0,
+    });
+
+    const reportAfterOwnSale = await LoanAccountService.getLoanFundedInventoryReport({ loanAccountId: loan.id });
+    expect(reportAfterOwnSale.productRows[0].currentStock).toBe(6); // Loan stock untouched!
+  });
+
+  it('7. Deleting a Loan Account requires Owner PIN in ReportsView and unlinks products cleanly', async () => {
+    const loan = await LoanAccountService.create({
+      name: 'Temp Test Loan',
+      lender_name: 'SBI',
+      principal_amount: 5000,
+    });
+    const prod = await InventoryService.createProduct({
+      name: 'Linked Tea 250g',
+      short_code: 'LT250',
+      category: 'Beverages',
+      unit_type: 'PCS',
+      purchase_price: 80,
+      selling_price: 100,
+      mrp: 105,
+      current_stock: 5,
+      low_stock_threshold: 1,
+      is_quick_tap: false,
+      loan_account_id: loan.id,
+      is_loan_funded: true,
+    });
+
+    render(<ReportsView />);
+    fireEvent.click(screen.getByTestId('view-mode-tabular'));
+    fireEvent.click(await screen.findByTestId('report-tab-loans'));
+
+    await waitFor(() => {
+      expect(screen.getByTestId(`delete-loan-btn-${loan.id}`)).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByTestId(`delete-loan-btn-${loan.id}`));
+    expect(screen.getByTestId('delete-loan-pin-modal')).toBeInTheDocument();
+
+    // Wrong PIN does NOT delete
+    fireEvent.change(screen.getByTestId('delete-loan-pin-input'), { target: { value: '9999' } });
+    fireEvent.click(screen.getByTestId('confirm-delete-loan-pin-btn'));
+    await waitFor(() => {
+      expect(screen.getByText(/Invalid.*PIN/i)).toBeInTheDocument();
+    });
+    expect(await db.loan_accounts.get(loan.id)).toBeTruthy();
+
+    // Valid default Owner PIN (1234) deletes and unlinks product
+    fireEvent.change(screen.getByTestId('delete-loan-pin-input'), { target: { value: '1234' } });
+    fireEvent.click(screen.getByTestId('confirm-delete-loan-pin-btn'));
+    await waitFor(async () => {
+      expect(await db.loan_accounts.get(loan.id)).toBeUndefined();
+    });
+
+    const unlinkedProd = await db.products.get(prod.id);
+    expect(unlinkedProd?.loan_account_id).toBeNull();
+    expect(unlinkedProd?.is_loan_funded).toBe(false);
   });
 });

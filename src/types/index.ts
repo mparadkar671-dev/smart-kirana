@@ -71,6 +71,8 @@ export interface Product {
   updated_at: string; // ISO Timestamp
 }
 
+export type LoanStockSalePriority = 'OWN_STOCK_FIRST' | 'LOAN_STOCK_FIRST';
+
 export interface LoanAccount {
   id: string; // UUID PK (e.g. "loan-1730000000-xyz")
   shop_id?: string; // Multi-tenant Shop ID (indexed)
@@ -81,6 +83,7 @@ export interface LoanAccount {
   interest_rate_pct?: number; // Annual or monthly interest % (optional)
   emi_or_daily_target?: number; // Daily or monthly repayment target (optional)
   amount_repaid: number; // Cumulative principal/amount already set aside or repaid to lender
+  stock_sale_priority?: LoanStockSalePriority; // Controls FIFO priority: sell existing own stock first vs loan stock first
   is_active: boolean;
   status?: 'ACTIVE' | 'CLOSED' | 'DEFAULTED';
   notes?: string;

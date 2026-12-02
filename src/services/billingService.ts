@@ -236,6 +236,7 @@ export class BillingService {
         db.production_batches,
         db.inventory_lots,
         db.sale_item_lot_allocations,
+        db.loan_accounts,
       ],
       async () => {
         // 1. Insert Sales Invoice
@@ -245,17 +246,40 @@ export class BillingService {
           db.sync_outbox
         );
 
-        // 2. FIFO Inventory Lot Allocation (Own-Capital sells FIRST before Loan-Funded stock)
+        // Load loan account priorities so each product respects OWN_STOCK_FIRST vs LOAN_STOCK_FIRST
+        const allLoans = await db.loan_accounts.toArray();
+        const loanPriorityMap = new Map<string, string>();
+        for (const l of allLoans) {
+          const stored =
+            l.stock_sale_priority ||
+            (typeof localStorage !== 'undefined'
+              ? localStorage.getItem(`kirana_loan_sale_priority_${l.id}`)
+              : null) ||
+            'OWN_STOCK_FIRST';
+          loanPriorityMap.set(l.id, stored);
+        }
+
+        // 2. FIFO Inventory Lot Allocation (Respects LoanAccount stock_sale_priority: OWN_STOCK_FIRST by default, or LOAN_STOCK_FIRST)
         const lotAllocations: SaleItemLotAllocation[] = [];
         for (const it of saleItems) {
-          const allProductLots = (await db.inventory_lots.where('product_id').equals(it.product_id).toArray())
-            .filter((l) => Number(l.remaining_qty) > 0)
-            .sort((a, b) => {
-              const cmp = a.created_at.localeCompare(b.created_at);
-              if (cmp !== 0) return cmp;
-              if (a.funding_source === b.funding_source) return 0;
+          const rawProductLots = (await db.inventory_lots.where('product_id').equals(it.product_id).toArray())
+            .filter((l) => Number(l.remaining_qty) > 0);
+
+          const preferLoanFirst =
+            (it.loan_account_id && loanPriorityMap.get(it.loan_account_id) === 'LOAN_STOCK_FIRST') ||
+            rawProductLots.some(
+              (l) => l.funding_source === 'LOAN' && l.loan_account_id && loanPriorityMap.get(l.loan_account_id) === 'LOAN_STOCK_FIRST'
+            );
+
+          const allProductLots = rawProductLots.sort((a, b) => {
+            if (a.funding_source !== b.funding_source) {
+              if (preferLoanFirst) {
+                return a.funding_source === 'LOAN' ? -1 : 1;
+              }
               return a.funding_source === 'OWN_CAPITAL' ? -1 : 1;
-            });
+            }
+            return a.created_at.localeCompare(b.created_at);
+          });
 
           if (allProductLots.length > 0) {
             let needed = roundQty(it.qty);
