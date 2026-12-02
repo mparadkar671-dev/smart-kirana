@@ -38,6 +38,7 @@ describe('Owner-Only CRUD, Manager Spectator Mode & 12-Hour Auto-Push Verificati
       mrp: 50,
       current_stock: 20,
       low_stock_threshold: 5,
+      is_quick_tap: false,
     });
 
     expect(prod.id).toBeDefined();
@@ -79,6 +80,7 @@ describe('Owner-Only CRUD, Manager Spectator Mode & 12-Hour Auto-Push Verificati
       mrp: 70,
       current_stock: 10,
       low_stock_threshold: 2,
+      is_quick_tap: false,
     });
 
     // Switch to MANAGER (Spectator)
@@ -95,6 +97,7 @@ describe('Owner-Only CRUD, Manager Spectator Mode & 12-Hour Auto-Push Verificati
         mrp: 15,
         current_stock: 5,
         low_stock_threshold: 1,
+        is_quick_tap: false,
       })
     ).rejects.toThrow(/Spectator Mode/i);
 
