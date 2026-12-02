@@ -1,8 +1,9 @@
 import React, { useState } from 'react';
-import { Product, LoanAccount } from '../../types';
+import { Product, LoanAccount, Wholesaler } from '../../types';
 import { InventoryService } from '../../services/inventoryService';
 import { LoanAccountService } from '../../services/loanAccountService';
-import { X, PlusCircle, MinusCircle, Home, AlertOctagon, HelpCircle, Check, Landmark, Plus } from 'lucide-react';
+import { WholesalerService } from '../../services/wholesalerService';
+import { X, PlusCircle, MinusCircle, Home, AlertOctagon, HelpCircle, Check, Landmark, Plus, Truck } from 'lucide-react';
 import { roundCurrency, roundQty, formatINR } from '../../utils/math';
 
 interface StockAdjustmentModalProps {
@@ -29,6 +30,15 @@ export const StockAdjustmentModal: React.FC<StockAdjustmentModalProps> = ({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  // Wholesaler / Supplier Dropdown & Inline Create State (for STOCK_IN)
+  const [wholesalers, setWholesalers] = useState<Wholesaler[]>([]);
+  const [selectedWholesalerId, setSelectedWholesalerId] = useState<string>('');
+  const [showInlineWholesaler, setShowInlineWholesaler] = useState<boolean>(false);
+  const [newWsName, setNewWsName] = useState<string>('');
+  const [newWsPhone, setNewWsPhone] = useState<string>('');
+  const [newWsAgency, setNewWsAgency] = useState<string>('');
+  const [isSavingWholesaler, setIsSavingWholesaler] = useState<boolean>(false);
+
   // Loan Funding State (for STOCK_IN)
   const [loanAccounts, setLoanAccounts] = useState<LoanAccount[]>([]);
   const [isFromLoan, setIsFromLoan] = useState<boolean>(false);
@@ -48,12 +58,43 @@ export const StockAdjustmentModal: React.FC<StockAdjustmentModalProps> = ({
     }
   };
 
+  const loadWholesalers = async (prod: Product) => {
+    try {
+      const list = await WholesalerService.getAll(prod.shop_id, prod.business_type);
+      setWholesalers(list);
+      if (prod.wholesaler_id && list.some((w) => w.id === prod.wholesaler_id)) {
+        setSelectedWholesalerId(prod.wholesaler_id);
+        const matched = list.find((w) => w.id === prod.wholesaler_id);
+        if (matched) setSupplierName(matched.name);
+      } else if (prod.last_supplier_name) {
+        const matchedByName = list.find(
+          (w) => w.name.trim().toLowerCase() === prod.last_supplier_name?.trim().toLowerCase()
+        );
+        if (matchedByName) {
+          setSelectedWholesalerId(matchedByName.id);
+          setSupplierName(matchedByName.name);
+        } else {
+          setSelectedWholesalerId('');
+        }
+      } else {
+        setSelectedWholesalerId('');
+      }
+    } catch {
+      setWholesalers([]);
+    }
+  };
+
   // Sync state when product changes
   React.useEffect(() => {
     if (product) {
       loadLoanAccounts();
+      loadWholesalers(product);
       setUnitCost(product.purchase_price);
       setSupplierName(product.last_supplier_name || '');
+      setShowInlineWholesaler(false);
+      setNewWsName('');
+      setNewWsPhone('');
+      setNewWsAgency('');
       setQty(product.unit_type === 'KG_LOOSE' || product.unit_type === 'LTR' ? 1.0 : 1);
       setStockInReason(
         product.id.startsWith('hmf-')
@@ -67,6 +108,40 @@ export const StockAdjustmentModal: React.FC<StockAdjustmentModalProps> = ({
       setErrorMsg(null);
     }
   }, [product?.id, mode, isOpen]);
+
+  const handleSaveInlineWholesaler = async () => {
+    if (!newWsName.trim()) {
+      setErrorMsg('Supplier / Wholesaler Name is required');
+      return;
+    }
+    const cleanPhone = newWsPhone.replace(/\D/g, '');
+    if (cleanPhone.length < 10) {
+      setErrorMsg('Please enter a valid 10-digit WhatsApp phone number for the supplier');
+      return;
+    }
+    setIsSavingWholesaler(true);
+    setErrorMsg(null);
+    try {
+      const created = await WholesalerService.create({
+        name: newWsName.trim(),
+        phone: cleanPhone,
+        agency_or_brand: newWsAgency.trim() || undefined,
+        business_type: product?.business_type || 'KIRANA_RETAIL',
+      });
+      const updated = await WholesalerService.getAll(product?.shop_id, product?.business_type);
+      setWholesalers(updated);
+      setSelectedWholesalerId(created.id);
+      setSupplierName(created.name);
+      setNewWsName('');
+      setNewWsPhone('');
+      setNewWsAgency('');
+      setShowInlineWholesaler(false);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to create wholesaler');
+    } finally {
+      setIsSavingWholesaler(false);
+    }
+  };
 
   const handleSaveInlineLoan = async () => {
     if (!newLoanName.trim()) {
@@ -132,11 +207,14 @@ export const StockAdjustmentModal: React.FC<StockAdjustmentModalProps> = ({
           setIsSubmitting(false);
           return;
         }
+        const matchedWs = wholesalers.find((w) => w.id === selectedWholesalerId);
         await InventoryService.restock({
           productId: product.id,
           qty,
           unitCost,
-          supplierName,
+          supplierName: matchedWs ? matchedWs.name : supplierName,
+          wholesalerId: matchedWs ? matchedWs.id : (product.wholesaler_id || null),
+          supplierPhone: matchedWs ? matchedWs.phone : product.supplier_phone,
           loanAccountId: isFromLoan ? selectedLoanId : null,
           reasonType: stockInReason,
           notes,
@@ -329,35 +407,127 @@ export const StockAdjustmentModal: React.FC<StockAdjustmentModalProps> = ({
             />
           </div>
 
-          {/* Wholesale Rate (Stock In only) */}
+          {/* Wholesale Rate & Supplier Dropdown (Stock In only) */}
           {mode === 'STOCK_IN' && (
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1 uppercase tracking-wide">
-                  Wholesale Cost / Unit (₹)
-                </label>
-                <input
-                  type="number"
-                  step="0.01"
-                  min="0"
-                  value={unitCost || ''}
-                  onChange={(e) => setUnitCost(parseFloat(e.target.value) || 0)}
-                  className="w-full px-3.5 py-2.5 border border-slate-300 rounded-xl text-sm focus:ring-2 focus:ring-blue-500 focus:outline-none"
-                />
+            <div className="space-y-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1 uppercase tracking-wide">
+                    Wholesale Cost / Unit (₹)
+                  </label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    value={unitCost || ''}
+                    onChange={(e) => setUnitCost(parseFloat(e.target.value) || 0)}
+                    className="w-full px-3.5 py-2.5 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white rounded-xl text-sm focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                  />
+                </div>
+
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 uppercase tracking-wide">
+                      Supplier / Wholesaler
+                    </label>
+                    <button
+                      type="button"
+                      data-testid="toggle-inline-wholesaler-btn"
+                      onClick={() => setShowInlineWholesaler(!showInlineWholesaler)}
+                      className="text-[11px] font-bold text-blue-600 dark:text-blue-400 hover:underline flex items-center gap-0.5"
+                    >
+                      <Plus className="w-3 h-3" />
+                      <span>{showInlineWholesaler ? 'Cancel' : 'New Supplier'}</span>
+                    </button>
+                  </div>
+                  <select
+                    data-testid="restock-wholesaler-select"
+                    value={selectedWholesalerId || (supplierName ? `__custom__:${supplierName}` : '')}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      if (val === '__ADD_NEW__') {
+                        setShowInlineWholesaler(true);
+                        return;
+                      }
+                      if (val.startsWith('__custom__:')) {
+                        setSelectedWholesalerId('');
+                        setSupplierName(val.replace('__custom__:', ''));
+                        return;
+                      }
+                      setSelectedWholesalerId(val);
+                      const found = wholesalers.find((w) => w.id === val);
+                      setSupplierName(found ? found.name : 'General Wholesaler');
+                    }}
+                    className="w-full px-3 py-2.5 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white rounded-xl text-sm font-medium focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                  >
+                    <option value="">-- Select Supplier / Wholesaler --</option>
+                    {wholesalers.map((w) => (
+                      <option key={w.id} value={w.id}>
+                        {w.name}
+                        {w.agency_or_brand ? ` (${w.agency_or_brand})` : ''}
+                      </option>
+                    ))}
+                    {!selectedWholesalerId &&
+                      supplierName &&
+                      !wholesalers.some((w) => w.name.toLowerCase() === supplierName.toLowerCase()) && (
+                        <option value={`__custom__:${supplierName}`}>
+                          {supplierName} (Current)
+                        </option>
+                      )}
+                    <option value="__ADD_NEW__">+ Create New Supplier / Wholesaler...</option>
+                  </select>
+                </div>
               </div>
 
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1 uppercase tracking-wide">
-                  Supplier Name
-                </label>
-                <input
-                  type="text"
-                  value={supplierName}
-                  onChange={(e) => setSupplierName(e.target.value)}
-                  placeholder="e.g. Mandi Wholesaler"
-                  className="w-full px-3.5 py-2.5 border border-slate-300 rounded-xl text-sm focus:ring-2 focus:ring-blue-500 focus:outline-none"
-                />
-              </div>
+              {/* Inline Create New Wholesaler Form */}
+              {showInlineWholesaler && (
+                <div
+                  data-testid="inline-wholesaler-form"
+                  className="p-3 bg-blue-50/70 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-800 rounded-xl space-y-2.5 animate-in fade-in"
+                >
+                  <div className="flex items-center gap-1.5 text-xs font-bold text-blue-900 dark:text-blue-200">
+                    <Truck className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                    <span>Add New Wholesaler / Supplier (Saves to Wholesalers Module)</span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <input
+                      type="text"
+                      data-testid="inline-wholesaler-name"
+                      value={newWsName}
+                      onChange={(e) => setNewWsName(e.target.value)}
+                      placeholder="Supplier Name * (e.g. Rameshwar Bhai)"
+                      className="px-3 py-2 border border-blue-200 dark:border-blue-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white rounded-lg text-xs focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    />
+                    <input
+                      type="tel"
+                      data-testid="inline-wholesaler-phone"
+                      value={newWsPhone}
+                      onChange={(e) => setNewWsPhone(e.target.value)}
+                      placeholder="10-Digit WhatsApp Phone *"
+                      className="px-3 py-2 border border-blue-200 dark:border-blue-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white rounded-lg text-xs focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    />
+                  </div>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      data-testid="inline-wholesaler-agency"
+                      value={newWsAgency}
+                      onChange={(e) => setNewWsAgency(e.target.value)}
+                      placeholder="Agency / Brand (Optional, e.g. APMC Grain)"
+                      className="flex-1 px-3 py-2 border border-blue-200 dark:border-blue-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white rounded-lg text-xs focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    />
+                    <button
+                      type="button"
+                      data-testid="save-inline-wholesaler-btn"
+                      disabled={isSavingWholesaler}
+                      onClick={handleSaveInlineWholesaler}
+                      className="px-3.5 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-bold transition disabled:opacity-50 shrink-0"
+                    >
+                      {isSavingWholesaler ? 'Saving...' : 'Save Supplier'}
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           )}
 

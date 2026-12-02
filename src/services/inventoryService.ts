@@ -469,6 +469,8 @@ export class InventoryService {
     qty: number;
     unitCost?: number;
     supplierName?: string;
+    wholesalerId?: string | null;
+    supplierPhone?: string;
     loanAccountId?: string | null;
     reasonType?: 'PURCHASE_IN' | 'BATCH_MADE_IN';
     notes?: string;
@@ -531,6 +533,12 @@ export class InventoryService {
 
       if (params.supplierName && params.supplierName.trim()) {
         updates.last_supplier_name = params.supplierName.trim();
+      }
+      if (params.wholesalerId !== undefined) {
+        updates.wholesaler_id = params.wholesalerId || null;
+      }
+      if (params.supplierPhone !== undefined) {
+        updates.supplier_phone = params.supplierPhone || undefined;
       }
       if (params.loanAccountId !== undefined) {
         if (effectiveLoanId) {
