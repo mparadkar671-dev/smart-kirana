@@ -95,14 +95,34 @@ export function createMultiSheetExcelWorkbook(sheets: SheetConfig[]): Uint8Array
 
 export class ReportsService {
   /**
+   * Helper to parse YYYY-MM-DD in local time without UTC day-shift
+   */
+  static parseLocalBoundary(dateStr: string, endOfDay: boolean): number {
+    const trimmed = String(dateStr || '').trim();
+    const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed);
+    if (match) {
+      const year = Number(match[1]);
+      const month = Number(match[2]) - 1;
+      const day = Number(match[3]);
+      return endOfDay
+        ? new Date(year, month, day, 23, 59, 59, 999).getTime()
+        : new Date(year, month, day, 0, 0, 0, 0).getTime();
+    }
+    const parsed = new Date(trimmed);
+    return endOfDay ? parsed.setHours(23, 59, 59, 999) : parsed.setHours(0, 0, 0, 0);
+  }
+
+  /**
    * Helper to filter records by created_at date range
    */
   static isDateInRange(dateStr: string, range?: DateFilterRange): boolean {
     if (!range) return true;
     const d = new Date(dateStr).getTime();
-    const start = new Date(range.startDate).setHours(0, 0, 0, 0);
-    const end = new Date(range.endDate).setHours(23, 59, 59, 999);
-    return d >= start && d <= end;
+    const start = this.parseLocalBoundary(range.startDate, false);
+    const end = this.parseLocalBoundary(range.endDate, true);
+    const minTs = Math.min(start, end);
+    const maxTs = Math.max(start, end);
+    return d >= minTs && d <= maxTs;
   }
 
   static getRangeLabel(range?: DateFilterRange): string {
@@ -1997,6 +2017,209 @@ export class ReportsService {
       theme: 'grid',
       headStyles: { fillColor: [217, 119, 6], fontSize: 9 },
       bodyStyles: { fontSize: 8.5 },
+    });
+
+    const pdfBuffer = doc.output('arraybuffer');
+    return { xlsxBuffer, pdfBuffer, data };
+  }
+
+  // =========================================================================
+  // 12. CUSTOMER CUSTOM DATE RANGE PURCHASE & UDHAR SETTLEMENT STATEMENT
+  // =========================================================================
+  static async getCustomerPurchaseStatementData(customerId: string, range?: DateFilterRange) {
+    const activeShopId = getActiveShopId();
+    const activeBiz = getActiveBusinessType();
+    const matchesScope = (item: { shop_id?: string | null; business_type?: string | null }) => {
+      if (item.shop_id && activeShopId) {
+        return item.shop_id === activeShopId;
+      }
+      return (item.business_type || 'KIRANA_RETAIL') === activeBiz;
+    };
+
+    const customer = await db.customers.get(customerId);
+    const [allInvoices, allSaleItems, allKhataTxs] = await Promise.all([
+      db.sales_invoices.toArray(),
+      db.sale_items.toArray(),
+      db.khata_transactions.toArray(),
+    ]);
+
+    const customerInvoices = allInvoices
+      .filter(
+        (inv) =>
+          inv.customer_id === customerId &&
+          inv.status !== 'VOIDED' &&
+          this.isDateInRange(inv.created_at, range) &&
+          matchesScope(inv)
+      )
+      .sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
+
+    const invoiceMap = new Map<string, SalesInvoice>();
+    for (const inv of customerInvoices) {
+      invoiceMap.set(inv.id, inv);
+    }
+
+    const items = allSaleItems
+      .filter((it) => invoiceMap.has(it.invoice_id))
+      .map((it) => {
+        const inv = invoiceMap.get(it.invoice_id)!;
+        const dateStr = inv.created_at.slice(0, 10);
+        return {
+          id: it.id,
+          date: dateStr,
+          createdAt: inv.created_at,
+          invoiceId: inv.id,
+          invoiceNumber: inv.invoice_number,
+          productId: it.product_id,
+          productName: it.product_name_snapshot,
+          qty: it.qty,
+          unitSellingPrice: roundCurrency(it.unit_selling_price),
+          lineTotal: roundCurrency(it.line_total),
+          paymentMode: inv.payment_mode,
+          invoiceStatus: inv.status,
+        };
+      })
+      .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
+
+    const periodJamaTxs = allKhataTxs
+      .filter(
+        (tx) =>
+          tx.customer_id === customerId &&
+          tx.entry_type === 'CREDIT_JAMA_RECEIVED' &&
+          this.isDateInRange(tx.created_at, range) &&
+          matchesScope(tx)
+      )
+      .sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
+
+    const totalPurchasedAmount = toRupees(
+      customerInvoices.reduce((sum, inv) => sum + toPaise(inv.grand_total), 0)
+    );
+    const totalPaidAtCounter = toRupees(
+      customerInvoices.reduce((sum, inv) => sum + toPaise(inv.amount_paid_now), 0)
+    );
+    const totalUdhariAddedInPeriod = toRupees(
+      customerInvoices.reduce((sum, inv) => sum + toPaise(inv.udhari_added), 0)
+    );
+    const totalJamaPaidInPeriod = toRupees(
+      periodJamaTxs.reduce((sum, tx) => sum + toPaise(tx.amount), 0)
+    );
+    const periodNetPayable = roundCurrency(totalUdhariAddedInPeriod - totalJamaPaidInPeriod);
+    const currentTotalUdhariBalance = roundCurrency(customer?.current_udhari_balance || 0);
+
+    return {
+      customer: customer || null,
+      dateRangeStr: this.getRangeLabel(range),
+      invoiceCount: customerInvoices.length,
+      items,
+      jamaPayments: periodJamaTxs,
+      totalPurchasedAmount,
+      totalPaidAtCounter,
+      totalUdhariAddedInPeriod,
+      totalJamaPaidInPeriod,
+      periodNetPayable,
+      currentTotalUdhariBalance,
+    };
+  }
+
+  static async generateCustomerPurchaseStatementReport(
+    shopProfile: ShopProfile,
+    customerId: string,
+    range?: DateFilterRange
+  ) {
+    const data = await this.getCustomerPurchaseStatementData(customerId, range);
+    const custName = data.customer?.name || 'Customer';
+    const custPhone = data.customer?.phone || '-';
+    const dateRangeStr = this.getRangeLabel(range);
+
+    const sheets: SheetConfig[] = [
+      {
+        sheetName: 'Customer_Purchase_Statement',
+        shopName: shopProfile.shop_name,
+        reportTitle: `Customer Purchase & Udhar Statement - ${custName} (${custPhone})`,
+        dateRangeStr,
+        generatedBy: shopProfile.owner_name,
+        headers: ['Date', 'Bill Number', 'Product Name', 'Qty', 'Selling Price (₹)', 'Total Amount (₹)', 'Payment Mode'],
+        rows: data.items.map((row) => [
+          row.date,
+          row.invoiceNumber,
+          row.productName,
+          row.qty,
+          `₹ ${row.unitSellingPrice.toFixed(2)}`,
+          `₹ ${row.lineTotal.toFixed(2)}`,
+          row.paymentMode,
+        ]),
+        totalsRow: [
+          'TOTAL',
+          `${data.invoiceCount} Bills`,
+          `${data.items.length} Items`,
+          '',
+          'Purchased:',
+          `₹ ${data.totalPurchasedAmount.toFixed(2)}`,
+          `Due Balance: ₹ ${data.currentTotalUdhariBalance.toFixed(2)}`,
+        ],
+      },
+      {
+        sheetName: 'Settlement_Summary',
+        shopName: shopProfile.shop_name,
+        reportTitle: `Billing Settlement Summary - ${custName}`,
+        dateRangeStr,
+        generatedBy: shopProfile.owner_name,
+        headers: ['Particulars', 'Amount (₹)'],
+        rows: [
+          ['Total Store Purchases in Period', `₹ ${data.totalPurchasedAmount.toFixed(2)}`],
+          ['Paid at Counter in Period', `₹ ${data.totalPaidAtCounter.toFixed(2)}`],
+          ['Udhari Added in Period', `₹ ${data.totalUdhariAddedInPeriod.toFixed(2)}`],
+          ['Jama / Payments Received in Period', `₹ ${data.totalJamaPaidInPeriod.toFixed(2)}`],
+          ['Period Net Udhar Change (Udhar - Jama)', `₹ ${data.periodNetPayable.toFixed(2)}`],
+          ['Total Current Udhar Balance Due (Payable Now)', `₹ ${data.currentTotalUdhariBalance.toFixed(2)}`],
+        ],
+      },
+    ];
+
+    const xlsxBuffer = createMultiSheetExcelWorkbook(sheets);
+
+    const doc = new jsPDF();
+    doc.setFontSize(15);
+    doc.text(shopProfile.shop_name, 14, 15);
+    doc.setFontSize(11);
+    doc.text(`Customer Purchase & Udhar Settlement Statement`, 14, 22);
+    doc.setFontSize(9);
+    doc.text(`Customer: ${custName}  |  Phone: ${custPhone}`, 14, 28);
+    doc.text(`Period: ${dateRangeStr}  |  UPI: ${shopProfile.upi_vpa || '-'}`, 14, 33);
+
+    autoTable(doc, {
+      startY: 38,
+      head: [['Date', 'Bill #', 'Product', 'Qty', 'Rate (Rs.)', 'Total (Rs.)']],
+      body:
+        data.items.length > 0
+          ? data.items.map((r) => [
+              r.date,
+              r.invoiceNumber,
+              r.productName,
+              String(r.qty),
+              r.unitSellingPrice.toFixed(2),
+              r.lineTotal.toFixed(2),
+            ])
+          : [['-', '-', 'No purchases found in selected date range', '-', '-', '0.00']],
+      theme: 'grid',
+      headStyles: { fillColor: [30, 58, 138], fontSize: 8.5 },
+      bodyStyles: { fontSize: 8 },
+    });
+
+    const finalY = (doc as any).lastAutoTable?.finalY ? (doc as any).lastAutoTable.finalY + 8 : 90;
+    autoTable(doc, {
+      startY: finalY,
+      head: [['Settlement Summary', 'Amount (Rs.)']],
+      body: [
+        ['Total Purchases in Period', `Rs. ${data.totalPurchasedAmount.toFixed(2)}`],
+        ['Paid at Counter in Period', `Rs. ${data.totalPaidAtCounter.toFixed(2)}`],
+        ['Udhari Added in Period', `Rs. ${data.totalUdhariAddedInPeriod.toFixed(2)}`],
+        ['Payments (Jama) Received in Period', `Rs. ${data.totalJamaPaidInPeriod.toFixed(2)}`],
+        ['Period Net Payable (Udhar - Jama)', `Rs. ${data.periodNetPayable.toFixed(2)}`],
+        ['Current Total Udhar Balance Due', `Rs. ${data.currentTotalUdhariBalance.toFixed(2)}`],
+      ],
+      theme: 'striped',
+      headStyles: { fillColor: [22, 163, 74], fontSize: 9 },
+      bodyStyles: { fontSize: 8.5, fontStyle: 'bold' },
     });
 
     const pdfBuffer = doc.output('arraybuffer');

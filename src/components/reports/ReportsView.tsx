@@ -61,7 +61,8 @@ export type ReportTab =
   | 'returns'
   | 'tax'
   | 'invoices'
-  | 'loans';
+  | 'loans'
+  | 'customer_statement';
 
 export type DatePreset =
   | 'TODAY'
@@ -70,7 +71,8 @@ export type DatePreset =
   | 'THIS_MONTH'
   | 'THIS_QUARTER'
   | 'THIS_YEAR'
-  | 'ALL';
+  | 'ALL'
+  | 'CUSTOM';
 
 function downloadFileBlob(buffer: ArrayBuffer | Uint8Array, filename: string, mimeType: string) {
   const blob = new Blob([buffer as any], { type: mimeType });
@@ -85,9 +87,21 @@ function downloadFileBlob(buffer: ArrayBuffer | Uint8Array, filename: string, mi
 }
 
 export const ReportsView: React.FC<ReportsViewProps> = ({ shopProfile, onDataChanged }) => {
+  const toLocalYmd = (d: Date) =>
+    `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
   const [activeTab, setActiveTab] = useState<ReportTab>('pnl');
   const [datePreset, setDatePreset] = useState<DatePreset>('TODAY');
+  const [customStartDate, setCustomStartDate] = useState<string>(() => {
+    const now = new Date();
+    return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-01`;
+  });
+  const [customEndDate, setCustomEndDate] = useState<string>(() => toLocalYmd(new Date()));
   const [isLoading, setIsLoading] = useState(false);
+
+  // Customer Custom Date Range Statement States
+  const [allCustomersList, setAllCustomersList] = useState<Customer[]>([]);
+  const [selectedStatementCustomerId, setSelectedStatementCustomerId] = useState<string>('');
+  const [customerStatementData, setCustomerStatementData] = useState<any>(null);
 
   // 7 Standardized Reports Data States
   const [pnlData, setPnlData] = useState<any>(null);
@@ -170,12 +184,18 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ shopProfile, onDataCha
       const yr = toLocalDateStr(new Date(now.getFullYear(), 0, 1));
       return { startDate: yr, endDate: todayStr };
     }
+    if (datePreset === 'CUSTOM') {
+      return {
+        startDate: customStartDate || todayStr,
+        endDate: customEndDate || todayStr,
+      };
+    }
     return undefined;
   };
 
   useEffect(() => {
     loadAllReports();
-  }, [datePreset, activeTab, viewMode, selectedLoanFilterId]);
+  }, [datePreset, customStartDate, customEndDate, activeTab, viewMode, selectedLoanFilterId, selectedStatementCustomerId]);
 
   // Dynamically refresh reports whenever local Dexie DB or multi-device WebSocket/REST sync updates data
   useEffect(() => {
@@ -191,7 +211,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ shopProfile, onDataCha
       window.removeEventListener('kirana-db-updated', handleDbUpdated);
       if (debounceTimer) clearTimeout(debounceTimer);
     };
-  }, [datePreset, activeTab, viewMode, selectedLoanFilterId]);
+  }, [datePreset, customStartDate, customEndDate, activeTab, viewMode, selectedLoanFilterId, selectedStatementCustomerId]);
 
   const loadAllReports = async () => {
     setIsLoading(true);
@@ -247,6 +267,22 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ shopProfile, onDataCha
         } else if (activeTab === 'loans') {
           const loanRep = await ReportsService.getLoanInventoryReportData(range, selectedLoanFilterId);
           setLoanReportData(loanRep);
+        } else if (activeTab === 'customer_statement') {
+          const custs = await db.customers.toArray();
+          const nonWalkIn = custs
+            .filter((c) => c.id !== '0000-WALK-IN')
+            .sort((a, b) => (b.current_udhari_balance || 0) - (a.current_udhari_balance || 0));
+          setAllCustomersList(nonWalkIn);
+          const targetCustId = selectedStatementCustomerId || nonWalkIn[0]?.id || '';
+          if (!selectedStatementCustomerId && targetCustId) {
+            setSelectedStatementCustomerId(targetCustId);
+          }
+          if (targetCustId) {
+            const stmt = await ReportsService.getCustomerPurchaseStatementData(targetCustId, range);
+            setCustomerStatementData(stmt);
+          } else {
+            setCustomerStatementData(null);
+          }
         }
       }
     } finally {
@@ -304,6 +340,18 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ shopProfile, onDataCha
       } else if (activeTab === 'loans') {
         const res = await ReportsService.generateLoanInventoryReport(defaultProfile, range, selectedLoanFilterId);
         downloadFileBlob(res.xlsxBuffer, `Loan_Stock_Sales_PnL_Report_${dateStr}.xlsx`, mime);
+      } else if (activeTab === 'customer_statement') {
+        if (!selectedStatementCustomerId) {
+          alert('Please select a customer first.');
+          return;
+        }
+        const res = await ReportsService.generateCustomerPurchaseStatementReport(
+          defaultProfile,
+          selectedStatementCustomerId,
+          range
+        );
+        const custSlug = (res.data.customer?.name || 'Customer').replace(/\s+/g, '_');
+        downloadFileBlob(res.xlsxBuffer, `Customer_Statement_${custSlug}_${dateStr}.xlsx`, mime);
       }
     } catch (err: any) {
       alert(`Excel export failed: ${err.message}`);
@@ -345,6 +393,18 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ shopProfile, onDataCha
       } else if (activeTab === 'loans') {
         res = await ReportsService.generateLoanInventoryReport(defaultProfile, range, selectedLoanFilterId);
         downloadFileBlob(res.pdfBuffer, `Loan_Stock_Sales_PnL_${dateStr}.pdf`, mime);
+      } else if (activeTab === 'customer_statement') {
+        if (!selectedStatementCustomerId) {
+          alert('Please select a customer first.');
+          return;
+        }
+        const stmtRes = await ReportsService.generateCustomerPurchaseStatementReport(
+          defaultProfile,
+          selectedStatementCustomerId,
+          range
+        );
+        const custSlug = (stmtRes.data.customer?.name || 'Customer').replace(/\s+/g, '_');
+        downloadFileBlob(stmtRes.pdfBuffer, `Customer_Statement_${custSlug}_${dateStr}.pdf`, mime);
       }
     } catch (err: any) {
       alert(`PDF export failed: ${err.message}`);
@@ -455,6 +515,8 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ shopProfile, onDataCha
         return 'This Year';
       case 'ALL':
         return 'All Time';
+      case 'CUSTOM':
+        return `${customStartDate} to ${customEndDate}`;
       default:
         return 'Selected Period';
     }
@@ -563,31 +625,61 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ shopProfile, onDataCha
           </button>
         </div>
 
-        {/* Date Filter Segmented Switcher */}
-        <div className="flex items-center gap-1 bg-slate-100 dark:bg-slate-800 p-1 rounded-xl text-xs" data-testid="date-preset-filter">
-          <Calendar className="w-3.5 h-3.5 text-slate-400 ml-1.5 mr-0.5" />
-          {[
-            { id: 'TODAY' as DatePreset, label: 'Today' },
-            { id: 'YESTERDAY' as DatePreset, label: 'Yesterday' },
-            { id: 'THIS_WEEK' as DatePreset, label: 'Week' },
-            { id: 'THIS_MONTH' as DatePreset, label: 'Month' },
-            { id: 'THIS_QUARTER' as DatePreset, label: 'Quarter' },
-            { id: 'THIS_YEAR' as DatePreset, label: 'Year' },
-            { id: 'ALL' as DatePreset, label: 'All' },
-          ].map((btn) => (
-            <button
-              key={btn.id}
-              type="button"
-              onClick={() => setDatePreset(btn.id)}
-              className={`px-2.5 py-1 rounded-lg font-bold transition ${
-                datePreset === btn.id
-                  ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
-                  : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
-              }`}
+        {/* Date Filter Segmented Switcher & Custom Date Range */}
+        <div className="flex flex-col sm:flex-row items-start sm:items-center gap-2 flex-wrap">
+          <div className="flex items-center gap-1 bg-slate-100 dark:bg-slate-800 p-1 rounded-xl text-xs flex-wrap" data-testid="date-preset-filter">
+            <Calendar className="w-3.5 h-3.5 text-slate-400 ml-1.5 mr-0.5" />
+            {[
+              { id: 'TODAY' as DatePreset, label: 'Today' },
+              { id: 'YESTERDAY' as DatePreset, label: 'Yesterday' },
+              { id: 'THIS_WEEK' as DatePreset, label: 'Week' },
+              { id: 'THIS_MONTH' as DatePreset, label: 'Month' },
+              { id: 'THIS_QUARTER' as DatePreset, label: 'Quarter' },
+              { id: 'THIS_YEAR' as DatePreset, label: 'Year' },
+              { id: 'ALL' as DatePreset, label: 'All' },
+              { id: 'CUSTOM' as DatePreset, label: 'Custom' },
+            ].map((btn) => (
+              <button
+                key={btn.id}
+                type="button"
+                data-testid={`date-preset-${btn.id.toLowerCase()}`}
+                onClick={() => setDatePreset(btn.id)}
+                className={`px-2.5 py-1 rounded-lg font-bold transition ${
+                  datePreset === btn.id
+                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
+                    : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+                }`}
+              >
+                {btn.label}
+              </button>
+            ))}
+          </div>
+
+          {datePreset === 'CUSTOM' && (
+            <div
+              data-testid="custom-date-range-inputs"
+              className="flex items-center gap-2 bg-white dark:bg-slate-900 border border-blue-200 dark:border-blue-800 px-2.5 py-1 rounded-xl text-xs shadow-2xs"
             >
-              {btn.label}
-            </button>
-          ))}
+              <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400">From:</span>
+              <input
+                type="date"
+                data-testid="custom-start-date-input"
+                value={customStartDate}
+                max={customEndDate || undefined}
+                onChange={(e) => setCustomStartDate(e.target.value)}
+                className="bg-transparent text-slate-900 dark:text-white font-semibold text-xs focus:outline-none"
+              />
+              <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400">To:</span>
+              <input
+                type="date"
+                data-testid="custom-end-date-input"
+                value={customEndDate}
+                min={customStartDate || undefined}
+                onChange={(e) => setCustomEndDate(e.target.value)}
+                className="bg-transparent text-slate-900 dark:text-white font-semibold text-xs focus:outline-none"
+              />
+            </div>
+          )}
         </div>
       </div>
 
@@ -722,6 +814,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ shopProfile, onDataCha
             { id: 'tax' as ReportTab, label: '8. HSN & GST Tax', icon: Receipt },
             { id: 'invoices' as ReportTab, label: '9. Bill Register', icon: Layers },
             { id: 'loans' as ReportTab, label: '10. 🏦 Loan Stock & Daily Set-Aside', icon: Landmark },
+            { id: 'customer_statement' as ReportTab, label: '11. 🧾 Customer Statement', icon: FileText },
           ].map((tab) => {
             const Icon = tab.icon;
             const isActive = activeTab === tab.id;
@@ -2117,6 +2210,167 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ shopProfile, onDataCha
               </table>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* =========================================================================
+          TAB 11: CUSTOMER CUSTOM DATE RANGE PURCHASE & UDHAR SETTLEMENT STATEMENT
+          ========================================================================= */}
+      {viewMode === 'tabular' && activeTab === 'customer_statement' && (
+        <div className="space-y-4" data-testid="customer-statement-container">
+          {/* Customer Picker & Period Banner */}
+          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-2xs">
+            <div>
+              <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                <FileText className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                <span>Customer Date-Wise Purchase &amp; Udhar Settlement Statement</span>
+              </h3>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                Select a customer and date range ({getDatePresetLabel()}) to view itemized purchases, selling prices, and total payable amount. Use Export PDF / Excel above to share directly with the customer.
+              </p>
+            </div>
+
+            <div className="flex items-center gap-2 w-full sm:w-auto">
+              <select
+                data-testid="statement-customer-select"
+                value={selectedStatementCustomerId}
+                onChange={(e) => setSelectedStatementCustomerId(e.target.value)}
+                className="w-full sm:w-72 px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-xl text-xs font-bold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+              >
+                {allCustomersList.length === 0 ? (
+                  <option value="">No registered customers found</option>
+                ) : (
+                  allCustomersList.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name} ({c.phone}) — Due: {formatINR(c.current_udhari_balance || 0)}
+                    </option>
+                  ))
+                )}
+              </select>
+            </div>
+          </div>
+
+          {customerStatementData && (
+            <>
+              {/* 4 Summary Cards */}
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3.5">
+                <div className="bg-white dark:bg-slate-900 p-4 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-2xs">
+                  <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400 uppercase">
+                    Purchases in Period
+                  </span>
+                  <p className="text-xl font-bold text-slate-900 dark:text-white mt-1" data-testid="stmt-total-purchased">
+                    {formatINR(customerStatementData.totalPurchasedAmount)}
+                  </p>
+                  <p className="text-[10px] text-slate-400">
+                    {customerStatementData.invoiceCount} Bills • {customerStatementData.items.length} Items
+                  </p>
+                </div>
+
+                <div className="bg-emerald-50/70 dark:bg-emerald-950/30 p-4 rounded-2xl border border-emerald-200 dark:border-emerald-800 shadow-2xs">
+                  <span className="text-[11px] font-bold text-emerald-800 dark:text-emerald-400 uppercase">
+                    Paid in Period
+                  </span>
+                  <p className="text-xl font-bold text-emerald-700 dark:text-emerald-300 mt-1" data-testid="stmt-total-paid">
+                    {formatINR(customerStatementData.totalPaidAtCounter + customerStatementData.totalJamaPaidInPeriod)}
+                  </p>
+                  <p className="text-[10px] text-emerald-600 dark:text-emerald-500">
+                    Counter: {formatINR(customerStatementData.totalPaidAtCounter)} + Jama: {formatINR(customerStatementData.totalJamaPaidInPeriod)}
+                  </p>
+                </div>
+
+                <div className="bg-amber-50/70 dark:bg-amber-950/30 p-4 rounded-2xl border border-amber-200 dark:border-amber-800 shadow-2xs">
+                  <span className="text-[11px] font-bold text-amber-800 dark:text-amber-400 uppercase">
+                    Period Net Udhar
+                  </span>
+                  <p className="text-xl font-bold text-amber-700 dark:text-amber-300 mt-1" data-testid="stmt-period-net">
+                    {formatINR(customerStatementData.periodNetPayable)}
+                  </p>
+                  <p className="text-[10px] text-amber-600 dark:text-amber-500">
+                    Udhar Added ({formatINR(customerStatementData.totalUdhariAddedInPeriod)}) − Jama
+                  </p>
+                </div>
+
+                <div className="bg-red-50/70 dark:bg-red-950/30 p-4 rounded-2xl border border-red-200 dark:border-red-800 shadow-2xs">
+                  <span className="text-[11px] font-bold text-red-800 dark:text-red-400 uppercase">
+                    Total Payable Due
+                  </span>
+                  <p className="text-xl font-extrabold text-red-700 dark:text-red-300 mt-1" data-testid="stmt-current-due">
+                    {formatINR(customerStatementData.currentTotalUdhariBalance)}
+                  </p>
+                  <p className="text-[10px] text-red-600 dark:text-red-400">
+                    Current total Udhar balance
+                  </p>
+                </div>
+              </div>
+
+              {/* Date-Wise Itemized Purchase Table */}
+              <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-2xs overflow-hidden">
+                <div className="px-4 py-3 bg-slate-50 dark:bg-slate-800/60 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+                  <h4 className="text-xs font-bold text-slate-800 dark:text-slate-200 uppercase">
+                    Date-Wise Product Purchases ({customerStatementData.dateRangeStr})
+                  </h4>
+                  <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                    {customerStatementData.customer?.name} ({customerStatementData.customer?.phone})
+                  </span>
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs" data-testid="customer-statement-table">
+                    <thead className="bg-slate-50/50 dark:bg-slate-800/40 border-b border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400 uppercase font-semibold">
+                      <tr>
+                        <th className="p-3">Date</th>
+                        <th className="p-3">Bill #</th>
+                        <th className="p-3">Product Purchased</th>
+                        <th className="p-3 text-right">Qty</th>
+                        <th className="p-3 text-right">Selling Price</th>
+                        <th className="p-3 text-right">Total Amount</th>
+                        <th className="p-3 text-center">Payment Mode</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                      {customerStatementData.items.length === 0 ? (
+                        <tr>
+                          <td colSpan={7} className="p-6 text-center text-slate-400">
+                            No product purchases recorded for this customer in the selected date range ({customerStatementData.dateRangeStr}).
+                          </td>
+                        </tr>
+                      ) : (
+                        customerStatementData.items.map((row: any) => (
+                          <tr key={row.id} className="hover:bg-slate-50/50 dark:hover:bg-slate-800/40">
+                            <td className="p-3 font-mono text-slate-600 dark:text-slate-300">{row.date}</td>
+                            <td className="p-3 font-mono text-blue-700 dark:text-blue-400 font-semibold">{row.invoiceNumber}</td>
+                            <td className="p-3 font-bold text-slate-900 dark:text-white">{row.productName}</td>
+                            <td className="p-3 text-right font-semibold text-slate-700 dark:text-slate-300">{row.qty}</td>
+                            <td className="p-3 text-right text-slate-600 dark:text-slate-400">{formatINR(row.unitSellingPrice)}</td>
+                            <td className="p-3 text-right font-bold text-slate-900 dark:text-white">{formatINR(row.lineTotal)}</td>
+                            <td className="p-3 text-center">
+                              <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300">
+                                {row.paymentMode}
+                              </span>
+                            </td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                    {customerStatementData.items.length > 0 && (
+                      <tfoot className="bg-slate-50 dark:bg-slate-800/80 border-t-2 border-slate-200 dark:border-slate-700 font-extrabold text-slate-900 dark:text-white">
+                        <tr>
+                          <td colSpan={5} className="p-3 text-right uppercase text-xs">
+                            Total Purchased in Period ({customerStatementData.dateRangeStr}):
+                          </td>
+                          <td className="p-3 text-right text-sm text-blue-700 dark:text-blue-300">
+                            {formatINR(customerStatementData.totalPurchasedAmount)}
+                          </td>
+                          <td className="p-3 text-center text-[11px] text-red-600 dark:text-red-400">
+                            Due: {formatINR(customerStatementData.currentTotalUdhariBalance)}
+                          </td>
+                        </tr>
+                      </tfoot>
+                    )}
+                  </table>
+                </div>
+              </div>
+            </>
+          )}
         </div>
       )}
 
