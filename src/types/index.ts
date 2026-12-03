@@ -73,6 +73,31 @@ export interface Product {
 
 export type LoanStockSalePriority = 'OWN_STOCK_FIRST' | 'LOAN_STOCK_FIRST';
 
+export type LoanWalletTransactionType =
+  | 'LOAN_OPENING'
+  | 'MATERIAL_PURCHASE'
+  | 'LOAN_SALE_RECOVERY'
+  | 'EMI_PAYMENT';
+
+export interface LoanWalletTransaction {
+  id: string;
+  shop_id?: string;
+  business_type?: BusinessType;
+  loan_account_id: string;
+  tx_type: LoanWalletTransactionType;
+  /** Always positive; LOAN_OPENING & LOAN_SALE_RECOVERY credit (+) wallet, MATERIAL_PURCHASE & EMI_PAYMENT debit (-) wallet */
+  amount: number;
+  product_id?: string | null;
+  product_name_snapshot?: string;
+  qty?: number;
+  invoice_id?: string | null;
+  principal_component?: number;
+  interest_component?: number;
+  tx_date: string; // YYYY-MM-DD
+  notes?: string;
+  created_at: string;
+}
+
 export interface LoanAccount {
   id: string; // UUID PK (e.g. "loan-1730000000-xyz")
   shop_id?: string; // Multi-tenant Shop ID (indexed)

@@ -3,6 +3,7 @@ import { ShopProfile, SalesInvoice, PaymentMode, Customer, SaleItem, Product, Lo
 import { db } from '../../db/db';
 import { ReportsService, DateFilterRange } from '../../services/reportsService';
 import { LoanAccountService, LoanInventoryReportData, LoanAccountSummaryRow } from '../../services/loanAccountService';
+import { InventoryService } from '../../services/inventoryService';
 import { SecurityAuditService } from '../../services/securityAuditService';
 import { GallaService } from '../../services/gallaService';
 import { ReceiptModal } from '../pos/ReceiptModal';
@@ -146,6 +147,16 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ shopProfile, onDataCha
   const [repayAmount, setRepayAmount] = useState<number>(0);
   const [isRecordingRepay, setIsRecordingRepay] = useState<boolean>(false);
   const [repayError, setRepayError] = useState<string | null>(null);
+
+  // Buy Material from Loan Wallet Modal State
+  const [showBuyFromLoanModal, setShowBuyFromLoanModal] = useState<boolean>(false);
+  const [buyLoanId, setBuyLoanId] = useState<string>('');
+  const [buyProductId, setBuyProductId] = useState<string>('');
+  const [buyQty, setBuyQty] = useState<number>(1);
+  const [buyUnitCost, setBuyUnitCost] = useState<number>(0);
+  const [buyNotes, setBuyNotes] = useState<string>('');
+  const [isBuyingFromLoan, setIsBuyingFromLoan] = useState<boolean>(false);
+  const [buyLoanError, setBuyLoanError] = useState<string | null>(null);
 
   // Owner PIN Authentication Modal for Loan Deletion
   const [deleteLoanAuthTarget, setDeleteLoanAuthTarget] = useState<LoanAccount | null>(null);
@@ -1832,6 +1843,30 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ shopProfile, onDataCha
 
               <button
                 type="button"
+                data-testid="report-buy-from-loan-wallet-btn"
+                onClick={async () => {
+                  const defaultLoan = loanReportData.loanAccounts[0]?.loanAccount.id || '';
+                  let prodsList = allStoreProducts;
+                  if (prodsList.length === 0) {
+                    prodsList = await db.products.toArray();
+                    setAllStoreProducts(prodsList);
+                  }
+                  const defaultProd = prodsList[0];
+                  setBuyLoanId(defaultLoan);
+                  setBuyProductId(defaultProd?.id || '');
+                  setBuyQty(1);
+                  setBuyUnitCost(defaultProd?.purchase_price || 0);
+                  setBuyNotes('');
+                  setBuyLoanError(null);
+                  setShowBuyFromLoanModal(true);
+                }}
+                className="px-3 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold flex items-center gap-1 shadow-2xs transition"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Buy Material from Loan Wallet</span>
+              </button>
+              <button
+                type="button"
                 data-testid="report-add-loan-toggle-btn"
                 onClick={() => setShowAddLoanForm(!showAddLoanForm)}
                 className="px-3 py-2 bg-purple-700 hover:bg-purple-800 text-white rounded-xl text-xs font-bold flex items-center gap-1 shadow-2xs transition"
@@ -1972,6 +2007,21 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ shopProfile, onDataCha
               </div>
               <p className="text-[10px] text-purple-200">
                 Keep <strong>{formatINR(loanReportData.totals.todayTotalPrincipalToSeparate)}</strong> aside from today&apos;s Galla cash to repay the loan principal of sold loan-funded items.
+              </p>
+            </div>
+
+            <div className="bg-gradient-to-br from-emerald-700 to-teal-800 text-white p-4 rounded-2xl shadow-sm space-y-1">
+              <span className="text-[11px] font-bold text-emerald-100 uppercase">
+                🏦 Live Loan Wallet Balance
+              </span>
+              <p
+                className="text-2xl font-black text-white mt-1"
+                data-testid="loan-wallet-balance"
+              >
+                {formatINR(loanReportData.totals.totalWalletBalance)}
+              </p>
+              <p className="text-[10px] text-emerald-100">
+                🔄 Rotated: <strong data-testid="loan-rotation-count">{loanReportData.totals.totalRotationCount}×</strong> • EMI Paid: <strong>{formatINR(loanReportData.totals.totalEmiPaid)}</strong>
               </p>
             </div>
 
@@ -2350,6 +2400,75 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ shopProfile, onDataCha
                         </td>
                       </tr>
                     ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {/* 4. LOAN WALLET UTILIZATION, RE-PURCHASE & EMI LEDGER */}
+          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-2xs overflow-hidden">
+            <div className="p-3.5 bg-slate-50 dark:bg-slate-800/60 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+              <h4 className="text-xs font-extrabold uppercase tracking-wider text-slate-700 dark:text-slate-300">
+                4. Loan Wallet Utilization, Material Re-Purchase &amp; EMI Ledger ({loanReportData.walletTransactions.length})
+              </h4>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/30 text-[11px] font-bold uppercase text-slate-500">
+                    <th className="p-3">Date</th>
+                    <th className="p-3">Entry Type</th>
+                    <th className="p-3">Product / Description</th>
+                    <th className="p-3 text-right">Credit (+ Wallet)</th>
+                    <th className="p-3 text-right">Debit (− Wallet)</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {loanReportData.walletTransactions.length === 0 ? (
+                    <tr>
+                      <td colSpan={5} className="p-6 text-center text-slate-400">
+                        No Loan Wallet entries yet. Use &ldquo;Buy Material from Loan Wallet&rdquo; or &ldquo;Pay EMI / Repay&rdquo; to track every rupee.
+                      </td>
+                    </tr>
+                  ) : (
+                    loanReportData.walletTransactions.map((tx) => {
+                      const isCredit = tx.tx_type === 'LOAN_OPENING' || tx.tx_type === 'LOAN_SALE_RECOVERY';
+                      return (
+                        <tr key={tx.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
+                          <td className="p-3 font-mono text-slate-600 dark:text-slate-300">{tx.tx_date}</td>
+                          <td className="p-3">
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                                tx.tx_type === 'LOAN_OPENING'
+                                  ? 'bg-purple-100 text-purple-800'
+                                  : tx.tx_type === 'LOAN_SALE_RECOVERY'
+                                  ? 'bg-emerald-100 text-emerald-800'
+                                  : tx.tx_type === 'MATERIAL_PURCHASE'
+                                  ? 'bg-blue-100 text-blue-800'
+                                  : 'bg-amber-100 text-amber-800'
+                              }`}
+                            >
+                              {tx.tx_type}
+                            </span>
+                          </td>
+                          <td className="p-3">
+                            <div className="font-bold text-slate-900 dark:text-white">
+                              {tx.product_name_snapshot ? `${tx.product_name_snapshot}${tx.qty ? ` × ${tx.qty}` : ''}` : tx.notes || tx.tx_type}
+                            </div>
+                            {tx.product_name_snapshot && tx.notes && (
+                              <div className="text-[11px] text-slate-500">{tx.notes}</div>
+                            )}
+                          </td>
+                          <td className="p-3 text-right font-extrabold text-emerald-600">
+                            {isCredit ? `+${formatINR(tx.amount)}` : '—'}
+                          </td>
+                          <td className="p-3 text-right font-extrabold text-rose-600">
+                            {!isCredit ? `-${formatINR(tx.amount)}` : '—'}
+                          </td>
+                        </tr>
+                      );
+                    })
                   )}
                 </tbody>
               </table>
@@ -2855,6 +2974,149 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ shopProfile, onDataCha
                   className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl font-bold transition disabled:opacity-50"
                 >
                   {isRecordingRepay ? 'Recording...' : 'Confirm Repayment'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Buy Material from Loan Wallet Modal */}
+      {showBuyFromLoanModal && loanReportData && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div
+            data-testid="buy-from-loan-wallet-modal"
+            className="bg-white dark:bg-slate-900 border border-emerald-200 dark:border-emerald-800 rounded-2xl shadow-2xl max-w-md w-full overflow-hidden"
+          >
+            <div className="p-4 bg-emerald-700 text-white flex items-center justify-between">
+              <span className="font-bold text-sm">🔄 Buy Material from Loan Wallet</span>
+              <button
+                type="button"
+                onClick={() => setShowBuyFromLoanModal(false)}
+                className="text-white/80 hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 space-y-3 text-xs">
+              {buyLoanError && (
+                <div className="p-2.5 bg-red-50 border border-red-200 rounded-xl text-red-700 font-semibold">
+                  {buyLoanError}
+                </div>
+              )}
+              <div>
+                <label className="block font-bold text-slate-600 dark:text-slate-300 mb-1">Loan Account *</label>
+                <select
+                  data-testid="buy-loan-select"
+                  value={buyLoanId}
+                  onChange={(e) => setBuyLoanId(e.target.value)}
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 rounded-xl font-semibold text-slate-900 dark:text-white"
+                >
+                  {loanReportData.loanAccounts.map((row) => (
+                    <option key={row.loanAccount.id} value={row.loanAccount.id}>
+                      {row.loanAccount.name} (Wallet: {formatINR(row.walletBalance)})
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block font-bold text-slate-600 dark:text-slate-300 mb-1">Product to Purchase *</label>
+                <select
+                  data-testid="buy-product-select"
+                  value={buyProductId}
+                  onChange={(e) => {
+                    const pid = e.target.value;
+                    setBuyProductId(pid);
+                    const p = allStoreProducts.find((x) => x.id === pid);
+                    if (p) setBuyUnitCost(p.purchase_price || 0);
+                  }}
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 rounded-xl font-semibold text-slate-900 dark:text-white"
+                >
+                  {allStoreProducts.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name} (Stock: {p.current_stock} {p.unit_type})
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-bold text-slate-600 dark:text-slate-300 mb-1">Quantity *</label>
+                  <input
+                    type="number"
+                    min="0.001"
+                    step="any"
+                    data-testid="buy-qty-input"
+                    value={buyQty || ''}
+                    onChange={(e) => setBuyQty(parseFloat(e.target.value) || 0)}
+                    className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 rounded-xl font-bold text-slate-900 dark:text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block font-bold text-slate-600 dark:text-slate-300 mb-1">Unit Purchase Cost (₹) *</label>
+                  <input
+                    type="number"
+                    min="0.01"
+                    step="any"
+                    data-testid="buy-cost-input"
+                    value={buyUnitCost || ''}
+                    onChange={(e) => setBuyUnitCost(parseFloat(e.target.value) || 0)}
+                    className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 rounded-xl font-bold text-slate-900 dark:text-white"
+                  />
+                </div>
+              </div>
+              <div className="p-2.5 bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 rounded-xl flex justify-between font-bold text-emerald-800 dark:text-emerald-300">
+                <span>Total Deducted from Loan Wallet:</span>
+                <span>{formatINR((buyQty || 0) * (buyUnitCost || 0))}</span>
+              </div>
+              <div>
+                <label className="block font-bold text-slate-600 dark:text-slate-300 mb-1">Notes (Optional)</label>
+                <input
+                  type="text"
+                  value={buyNotes}
+                  onChange={(e) => setBuyNotes(e.target.value)}
+                  placeholder="e.g. Re-purchased from loan wallet balance"
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 rounded-xl text-slate-900 dark:text-white"
+                />
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowBuyFromLoanModal(false)}
+                  className="px-4 py-2 border border-slate-300 rounded-xl font-bold text-slate-600"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  data-testid="confirm-buy-from-loan-btn"
+                  disabled={isBuyingFromLoan}
+                  onClick={async () => {
+                    if (!buyLoanId || !buyProductId || buyQty <= 0 || buyUnitCost <= 0) {
+                      setBuyLoanError('Select loan, product, valid quantity and unit cost (> ₹0).');
+                      return;
+                    }
+                    setIsBuyingFromLoan(true);
+                    setBuyLoanError(null);
+                    try {
+                      await InventoryService.restock({
+                        productId: buyProductId,
+                        qty: buyQty,
+                        unitCost: buyUnitCost,
+                        loanAccountId: buyLoanId,
+                        notes: buyNotes.trim() || 'Material purchased from Loan Wallet',
+                      });
+                      setShowBuyFromLoanModal(false);
+                      await loadAllReports();
+                    } catch (err) {
+                      setBuyLoanError(err instanceof Error ? err.message : 'Purchase failed');
+                    } finally {
+                      setIsBuyingFromLoan(false);
+                    }
+                  }}
+                  className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl font-bold disabled:opacity-50"
+                >
+                  {isBuyingFromLoan ? 'Saving...' : 'Confirm Purchase from Wallet'}
                 </button>
               </div>
             </div>

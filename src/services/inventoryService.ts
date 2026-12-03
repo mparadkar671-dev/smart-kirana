@@ -176,6 +176,27 @@ export class InventoryService {
     // Also place in active db proxy so UI updates immediately
     await db.products.put(newProduct).catch(() => {});
 
+    // Record Loan Wallet Ledger entry if opening stock was purchased using a Loan Account
+    if (newProduct.loan_account_id && newProduct.current_stock > 0 && newProduct.purchase_price > 0) {
+      const purchaseAmt = roundCurrency(newProduct.current_stock * newProduct.purchase_price);
+      await db.loan_wallet_transactions
+        .put({
+          id: `lwt-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+          shop_id: newProduct.shop_id || activeShopId,
+          business_type: resolvedBiz,
+          loan_account_id: newProduct.loan_account_id,
+          tx_type: 'MATERIAL_PURCHASE',
+          amount: purchaseAmt,
+          product_id: newProduct.id,
+          product_name_snapshot: newProduct.name,
+          qty: newProduct.current_stock,
+          tx_date: new Date().toISOString().slice(0, 10),
+          notes: `Opening stock purchased from Loan Wallet (${newProduct.current_stock} ${newProduct.unit_type})`,
+          created_at: new Date().toISOString(),
+        })
+        .catch(() => {});
+    }
+
     // Queue sync in outbox so it is NEVER purged as stale
     await targetDb.queueSync(
       {
@@ -481,7 +502,7 @@ export class InventoryService {
     let updatedProduct!: Product;
     let newLog!: InventoryLog;
 
-    await db.transaction('rw', [db.products, db.inventory_logs, db.inventory_lots, db.sync_outbox], async () => {
+    await db.transaction('rw', [db.products, db.inventory_logs, db.inventory_lots, db.loan_wallet_transactions, db.sync_outbox], async () => {
       const product = await db.products.get(params.productId);
       if (!product) throw new Error(`Product not found: ${params.productId}`);
 
@@ -605,6 +626,24 @@ export class InventoryService {
         { table_name: 'inventory_lots', operation: 'INSERT', payload: newLot as unknown as Record<string, unknown>, shop_id: newLot.shop_id },
         db.sync_outbox
       );
+
+      if (effectiveLoanId && params.qty > 0 && cost > 0) {
+        const purchaseAmt = roundCurrency(params.qty * cost);
+        await db.loan_wallet_transactions.put({
+          id: `lwt-${nowMs}-${Math.random().toString(36).substring(2, 6)}`,
+          shop_id: product.shop_id || 'current_shop',
+          business_type: product.business_type || 'KIRANA_RETAIL',
+          loan_account_id: effectiveLoanId,
+          tx_type: 'MATERIAL_PURCHASE',
+          amount: purchaseAmt,
+          product_id: product.id,
+          product_name_snapshot: product.name,
+          qty: roundQty(params.qty),
+          tx_date: nowIso.slice(0, 10),
+          notes: params.notes?.trim() || `Restocked +${params.qty} ${product.unit_type} from Loan Wallet`,
+          created_at: nowIso,
+        });
+      }
 
       updatedProduct = { ...product, ...updates };
     });

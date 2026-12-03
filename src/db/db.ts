@@ -16,6 +16,7 @@ import {
   SalesReturnReason,
   Wholesaler,
   LoanAccount,
+  LoanWalletTransaction,
   InventoryLot,
   SaleItemLotAllocation,
   AdvanceOrder,
@@ -74,6 +75,7 @@ export class KiranaDatabase extends Dexie {
   credit_notes!: EntityTable<CreditNote, 'id'>;
   wholesalers!: EntityTable<Wholesaler, 'id'>;
   loan_accounts!: EntityTable<LoanAccount, 'id'>;
+  loan_wallet_transactions!: EntityTable<LoanWalletTransaction, 'id'>;
   inventory_lots!: EntityTable<InventoryLot, 'id'>;
   sale_item_lot_allocations!: EntityTable<SaleItemLotAllocation, 'id'>;
   advance_orders!: EntityTable<AdvanceOrder, 'id'>;
@@ -291,6 +293,32 @@ export class KiranaDatabase extends Dexie {
       security_audit_logs: 'id, shop_id, business_type, [shop_id+business_type], event_type, timestamp',
     });
 
+    this.version(15).stores({
+      products: 'id, shop_id, business_type, [shop_id+business_type], barcode, short_code, name, marathi_name, search_keywords, category, is_quick_tap, wholesaler_id, loan_account_id, updated_at',
+      inventory_logs: 'id, shop_id, business_type, [shop_id+business_type], product_id, reason_type, reference_id, loan_account_id, created_at',
+      customers: 'id, shop_id, business_type, [shop_id+business_type], phone, name, current_udhari_balance, created_at',
+      sales_invoices: 'id, shop_id, business_type, [shop_id+business_type], invoice_number, customer_id, payment_mode, status, credit_note_number, created_at',
+      sale_items: 'id, shop_id, business_type, [shop_id+business_type], invoice_id, product_id, loan_account_id',
+      khata_transactions: 'id, shop_id, business_type, [shop_id+business_type], customer_id, entry_type, invoice_id, payment_channel, created_at',
+      expenses_and_drawings: 'id, shop_id, business_type, [shop_id+business_type], entry_type, category, paid_via, created_at',
+      daily_galla_sessions: 'id, shop_id, business_type, [shop_id+business_type], [shop_id+session_date], session_date, created_at',
+      shop_profile: 'id, shop_id, invite_code, business_type',
+      store_users: 'id, user_id, email, role, shop_id, created_at',
+      sync_outbox: 'id, table_name, shop_id, status, created_at, retry_count',
+      credit_notes: 'id, shop_id, credit_note_number, original_invoice_id, customer_id, created_at',
+      wholesalers: 'id, shop_id, business_type, [shop_id+business_type], name, phone, agency_or_brand, is_active, created_at',
+      loan_accounts: 'id, shop_id, name, lender_name, is_active, created_at',
+      loan_wallet_transactions: 'id, shop_id, business_type, loan_account_id, tx_type, product_id, invoice_id, tx_date, created_at',
+      inventory_lots: 'id, shop_id, business_type, [shop_id+business_type], product_id, funding_source, loan_account_id, remaining_qty, created_at',
+      sale_item_lot_allocations: 'id, shop_id, business_type, [shop_id+business_type], sale_item_id, invoice_id, product_id, lot_id, loan_account_id, created_at',
+      advance_orders: 'id, shop_id, business_type, [shop_id+business_type], customer_id, delivery_date, status, created_at',
+      business_workspaces: 'business_type, updated_at',
+      production_batches: 'id, shop_id, business_type, [shop_id+business_type], product_id, batch_code, status, expires_at, produced_at',
+      purchase_invoices: 'id, shop_id, business_type, [shop_id+business_type], invoice_number, wholesaler_id, invoice_date, created_at',
+      wholesaler_khata_transactions: 'id, shop_id, business_type, [shop_id+business_type], wholesaler_id, entry_type, created_at',
+      security_audit_logs: 'id, shop_id, business_type, [shop_id+business_type], event_type, timestamp',
+    });
+
     this.version(14).stores({
       products: 'id, shop_id, business_type, [shop_id+business_type], barcode, short_code, name, marathi_name, search_keywords, category, is_quick_tap, wholesaler_id, loan_account_id, updated_at',
       inventory_logs: 'id, shop_id, business_type, [shop_id+business_type], product_id, reason_type, reference_id, loan_account_id, created_at',
@@ -306,6 +334,32 @@ export class KiranaDatabase extends Dexie {
       credit_notes: 'id, shop_id, credit_note_number, original_invoice_id, customer_id, created_at',
       wholesalers: 'id, shop_id, business_type, [shop_id+business_type], name, phone, agency_or_brand, is_active, created_at',
       loan_accounts: 'id, shop_id, name, lender_name, is_active, created_at',
+      inventory_lots: 'id, shop_id, business_type, [shop_id+business_type], product_id, funding_source, loan_account_id, remaining_qty, created_at',
+      sale_item_lot_allocations: 'id, shop_id, business_type, [shop_id+business_type], sale_item_id, invoice_id, product_id, lot_id, loan_account_id, created_at',
+      advance_orders: 'id, shop_id, business_type, [shop_id+business_type], customer_id, delivery_date, status, created_at',
+      business_workspaces: 'business_type, updated_at',
+      production_batches: 'id, shop_id, business_type, [shop_id+business_type], product_id, batch_code, status, expires_at, produced_at',
+      purchase_invoices: 'id, shop_id, business_type, [shop_id+business_type], invoice_number, wholesaler_id, invoice_date, created_at',
+      wholesaler_khata_transactions: 'id, shop_id, business_type, [shop_id+business_type], wholesaler_id, entry_type, created_at',
+      security_audit_logs: 'id, shop_id, business_type, [shop_id+business_type], event_type, timestamp',
+    });
+
+    this.version(15).stores({
+      products: 'id, shop_id, business_type, [shop_id+business_type], barcode, short_code, name, marathi_name, search_keywords, category, is_quick_tap, wholesaler_id, loan_account_id, updated_at',
+      inventory_logs: 'id, shop_id, business_type, [shop_id+business_type], product_id, reason_type, reference_id, loan_account_id, created_at',
+      customers: 'id, shop_id, business_type, [shop_id+business_type], phone, name, current_udhari_balance, created_at',
+      sales_invoices: 'id, shop_id, business_type, [shop_id+business_type], invoice_number, customer_id, payment_mode, status, credit_note_number, created_at',
+      sale_items: 'id, shop_id, business_type, [shop_id+business_type], invoice_id, product_id, loan_account_id',
+      khata_transactions: 'id, shop_id, business_type, [shop_id+business_type], customer_id, entry_type, invoice_id, payment_channel, created_at',
+      expenses_and_drawings: 'id, shop_id, business_type, [shop_id+business_type], entry_type, category, paid_via, created_at',
+      daily_galla_sessions: 'id, shop_id, business_type, [shop_id+business_type], [shop_id+session_date], session_date, created_at',
+      shop_profile: 'id, shop_id, invite_code, business_type',
+      store_users: 'id, user_id, email, role, shop_id, created_at',
+      sync_outbox: 'id, table_name, shop_id, status, created_at, retry_count',
+      credit_notes: 'id, shop_id, credit_note_number, original_invoice_id, customer_id, created_at',
+      wholesalers: 'id, shop_id, business_type, [shop_id+business_type], name, phone, agency_or_brand, is_active, created_at',
+      loan_accounts: 'id, shop_id, name, lender_name, is_active, created_at',
+      loan_wallet_transactions: 'id, shop_id, business_type, loan_account_id, tx_type, product_id, invoice_id, tx_date, created_at',
       inventory_lots: 'id, shop_id, business_type, [shop_id+business_type], product_id, funding_source, loan_account_id, remaining_qty, created_at',
       sale_item_lot_allocations: 'id, shop_id, business_type, [shop_id+business_type], sale_item_id, invoice_id, product_id, lot_id, loan_account_id, created_at',
       advance_orders: 'id, shop_id, business_type, [shop_id+business_type], customer_id, delivery_date, status, created_at',
@@ -332,6 +386,7 @@ export class KiranaDatabase extends Dexie {
       this.credit_notes,
       this.wholesalers,
       this.loan_accounts,
+      this.loan_wallet_transactions,
       this.advance_orders,
       this.production_batches,
       this.purchase_invoices,

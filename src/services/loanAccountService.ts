@@ -1,5 +1,14 @@
 import { db } from '../db/db';
-import { LoanAccount, LoanStockSalePriority, Product, InventoryLog, SaleItem, SalesInvoice } from '../types';
+import {
+  LoanAccount,
+  LoanStockSalePriority,
+  LoanWalletTransaction,
+  LoanWalletTransactionType,
+  Product,
+  InventoryLog,
+  SaleItem,
+  SalesInvoice,
+} from '../types';
 import { roundCurrency, roundQty } from '../utils/math';
 import { cloudSyncService } from './cloudSyncService';
 
@@ -60,11 +69,16 @@ export interface LoanAccountSummaryRow {
   todayPrincipalToSetAside: number;
   todayProfitEarned: number;
   remainingLoanToRepay: number;
+  // Compounding Loan Wallet Metrics
+  walletBalance: number;
+  totalEmiPaid: number;
+  rotationCount: number;
 }
 
 export interface LoanInventoryReportData {
   loanAccounts: LoanAccountSummaryRow[];
   productRows: LoanProductPerformanceRow[];
+  walletTransactions: LoanWalletTransaction[];
   categorySummary: {
     category: string;
     productsCount: number;
@@ -89,6 +103,9 @@ export interface LoanInventoryReportData {
     todayTotalRevenueFromLoanStock: number;
     todayTotalPrincipalToSeparate: number;
     todayTotalProfitFromLoanStock: number;
+    totalWalletBalance: number;
+    totalRotationCount: number;
+    totalEmiPaid: number;
   };
 }
 
@@ -170,8 +187,20 @@ export class LoanAccountService {
     };
     this.setStoredSalePriority(loan.id, priority);
 
-    await db.transaction('rw', [db.loan_accounts, db.sync_outbox], async () => {
+    const openingTx: LoanWalletTransaction = {
+      id: `lwt-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+      shop_id: shopId,
+      loan_account_id: loan.id,
+      tx_type: 'LOAN_OPENING',
+      amount: loan.principal_amount,
+      tx_date: now.slice(0, 10),
+      notes: `Sanctioned loan credited: ${loan.name}`,
+      created_at: now,
+    };
+
+    await db.transaction('rw', [db.loan_accounts, db.loan_wallet_transactions, db.sync_outbox], async () => {
       await db.loan_accounts.add(loan);
+      await db.loan_wallet_transactions.add(openingTx);
       await db.queueSync(
         {
           table_name: 'loan_accounts',
@@ -246,15 +275,81 @@ export class LoanAccountService {
   }
 
   /**
-   * Records a daily or periodic repayment toward a Loan Account
+   * Records an explicit Loan Wallet Ledger entry (MATERIAL_PURCHASE, LOAN_SALE_RECOVERY, EMI_PAYMENT)
    */
-  static async recordRepayment(loanId: string, repaymentAmount: number): Promise<LoanAccount> {
+  static async recordWalletTransaction(input: {
+    loanAccountId: string;
+    txType: LoanWalletTransactionType;
+    amount: number;
+    productId?: string | null;
+    productName?: string;
+    qty?: number;
+    invoiceId?: string | null;
+    principalComponent?: number;
+    interestComponent?: number;
+    txDate?: string;
+    notes?: string;
+  }): Promise<LoanWalletTransaction> {
+    const cleanAmt = roundCurrency(Math.abs(input.amount));
+    if (cleanAmt <= 0) throw new Error('Wallet transaction amount must be greater than ₹0');
+
+    const shopId = this.getActiveShopId();
+    const now = new Date().toISOString();
+    const tx: LoanWalletTransaction = {
+      id: `lwt-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
+      shop_id: shopId,
+      loan_account_id: input.loanAccountId,
+      tx_type: input.txType,
+      amount: cleanAmt,
+      product_id: input.productId || null,
+      product_name_snapshot: input.productName,
+      qty: input.qty,
+      invoice_id: input.invoiceId || null,
+      principal_component: input.principalComponent,
+      interest_component: input.interestComponent,
+      tx_date: (input.txDate || now.slice(0, 10)).slice(0, 10),
+      notes: input.notes?.trim() || undefined,
+      created_at: now,
+    };
+
+    await db.loan_wallet_transactions.put(tx);
+    return tx;
+  }
+
+  /**
+   * Records a daily or periodic EMI / repayment toward a Loan Account and deducts from Loan Wallet
+   */
+  static async recordRepayment(
+    loanId: string,
+    repaymentAmount: number,
+    options?: {
+      principalComponent?: number;
+      interestComponent?: number;
+      txDate?: string;
+      notes?: string;
+    }
+  ): Promise<LoanAccount> {
     if (repaymentAmount <= 0) throw new Error('Repayment amount must be positive');
     const existing = await db.loan_accounts.get(loanId);
     if (!existing) throw new Error('Loan account not found');
 
-    const nextRepaid = roundCurrency((existing.amount_repaid || 0) + repaymentAmount);
+    const principalPaid =
+      options?.principalComponent !== undefined
+        ? roundCurrency(options.principalComponent)
+        : roundCurrency(repaymentAmount);
+    const nextRepaid = roundCurrency((existing.amount_repaid || 0) + principalPaid);
     await this.update(loanId, { amount_repaid: nextRepaid });
+
+    await this.recordWalletTransaction({
+      loanAccountId: loanId,
+      txType: 'EMI_PAYMENT',
+      amount: roundCurrency(repaymentAmount),
+      principalComponent: principalPaid,
+      interestComponent: roundCurrency(options?.interestComponent || 0),
+      txDate: options?.txDate,
+      notes: options?.notes || `EMI / Loan Repayment (${existing.name})`,
+    });
+
     return (await db.loan_accounts.get(loanId))!;
   }
 
@@ -312,7 +407,7 @@ export class LoanAccountService {
     startDate?: string;
     endDate?: string;
   }): Promise<LoanInventoryReportData> {
-    const [allLoans, allProducts, allLogs, allInvoices, allSaleItems, allLots, allLotAllocations] = await Promise.all([
+    const [allLoans, allProducts, allLogs, allInvoices, allSaleItems, allLots, allLotAllocations, allWalletTxs] = await Promise.all([
       this.getAll(),
       db.products.toArray(),
       db.inventory_logs.toArray(),
@@ -320,6 +415,7 @@ export class LoanAccountService {
       db.sale_items.toArray(),
       db.inventory_lots.toArray(),
       db.sale_item_lot_allocations.toArray(),
+      db.loan_wallet_transactions.toArray().catch(() => [] as LoanWalletTransaction[]),
     ]);
 
     const loanMap = new Map<string, LoanAccount>(allLoans.map((l) => [l.id, l]));
@@ -608,6 +704,37 @@ export class LoanAccountService {
           ? Math.min(100, Math.round((amountRepaid / loan.principal_amount) * 1000) / 10)
           : 0;
 
+      // Compounding Loan Wallet Balance:
+      // Credits: Principal Opening + Full Loan Sales (Cost + Profit)
+      // Debits: Material Purchases + EMI Payments
+      const loanTxs = allWalletTxs.filter((t) => t.loan_account_id === loan.id);
+      const hasLedgerOpening = loanTxs.some((t) => t.tx_type === 'LOAN_OPENING');
+      const totalEmiFromLedger = roundCurrency(
+        loanTxs.filter((t) => t.tx_type === 'EMI_PAYMENT').reduce((s, t) => s + t.amount, 0)
+      );
+      const totalEmiPaid = totalEmiFromLedger > 0 ? totalEmiFromLedger : amountRepaid;
+
+      let walletBalance: number;
+      if (hasLedgerOpening) {
+        const credits = loanTxs
+          .filter((t) => t.tx_type === 'LOAN_OPENING' || t.tx_type === 'LOAN_SALE_RECOVERY')
+          .reduce((s, t) => s + t.amount, 0);
+        const debits = loanTxs
+          .filter((t) => t.tx_type === 'MATERIAL_PURCHASE' || t.tx_type === 'EMI_PAYMENT')
+          .reduce((s, t) => s + t.amount, 0);
+        walletBalance = roundCurrency(Math.max(0, credits - debits));
+      } else {
+        // Backward-compatible calculation for loans created before wallet ledger
+        walletBalance = roundCurrency(
+          Math.max(0, loan.principal_amount + totalSalesRevenue - totalPurchasedFromLoan - totalEmiPaid)
+        );
+      }
+
+      const rotationCount =
+        loan.principal_amount > 0
+          ? Math.round((totalPurchasedFromLoan / loan.principal_amount) * 100) / 100
+          : 0;
+
       return {
         loanAccount: loan,
         linkedProductsCount: rowsForLoan.length,
@@ -627,6 +754,9 @@ export class LoanAccountService {
         todayPrincipalToSetAside,
         todayProfitEarned,
         remainingLoanToRepay,
+        walletBalance,
+        totalEmiPaid,
+        rotationCount,
       };
     });
 
@@ -714,11 +844,31 @@ export class LoanAccountService {
       todayTotalProfitFromLoanStock: roundCurrency(
         productRows.reduce((s, r) => s + r.todayNetProfit, 0)
       ),
+      totalWalletBalance: roundCurrency(
+        loanAccounts.reduce((s, l) => s + l.walletBalance, 0)
+      ),
+      totalRotationCount:
+        filteredLoans.reduce((s, l) => s + l.principal_amount, 0) > 0
+          ? Math.round(
+              (productRows.reduce((s, r) => s + r.totalPurchaseCostFromLoan, 0) /
+                filteredLoans.reduce((s, l) => s + l.principal_amount, 0)) *
+                100
+            ) / 100
+          : 0,
+      totalEmiPaid: roundCurrency(
+        loanAccounts.reduce((s, l) => s + l.totalEmiPaid, 0)
+      ),
     };
+
+    const walletTransactions = allWalletTxs
+      .filter((t) => !targetLoanFilter || t.loan_account_id === targetLoanFilter)
+      .filter((t) => isDateInRange(t.created_at || `${t.tx_date}T12:00:00`))
+      .sort((a, b) => b.tx_date.localeCompare(a.tx_date) || b.created_at.localeCompare(a.created_at));
 
     return {
       loanAccounts,
       productRows,
+      walletTransactions,
       categorySummary,
       totals,
     };

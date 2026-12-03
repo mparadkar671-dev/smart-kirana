@@ -237,6 +237,7 @@ export class BillingService {
         db.inventory_lots,
         db.sale_item_lot_allocations,
         db.loan_accounts,
+        db.loan_wallet_transactions,
       ],
       async () => {
         // 1. Insert Sales Invoice
@@ -345,6 +346,42 @@ export class BillingService {
               { table_name: 'sale_item_lot_allocations', operation: 'INSERT', payload: alloc as unknown as Record<string, unknown>, shop_id: alloc.shop_id },
               db.sync_outbox
             );
+          }
+
+          // Credit Full Sale Amount (Cost + Profit) of Loan-Funded items back to Loan Wallet
+          const loanSaleMap = new Map<string, { loanId: string; productId: string; productName: string; qty: number; revenue: number }>();
+          for (const alloc of lotAllocations) {
+            if (alloc.funding_source === 'LOAN' && alloc.loan_account_id && alloc.revenue_amount > 0) {
+              const key = `${alloc.loan_account_id}::${alloc.product_id}`;
+              const matchedItem = saleItems.find((si) => si.id === alloc.sale_item_id);
+              const prev = loanSaleMap.get(key) || {
+                loanId: alloc.loan_account_id,
+                productId: alloc.product_id,
+                productName: matchedItem?.product_name_snapshot || 'Loan Product',
+                qty: 0,
+                revenue: 0,
+              };
+              prev.qty = roundQty(prev.qty + alloc.qty_allocated);
+              prev.revenue = roundCurrency(prev.revenue + alloc.revenue_amount);
+              loanSaleMap.set(key, prev);
+            }
+          }
+          for (const entry of loanSaleMap.values()) {
+            await db.loan_wallet_transactions.put({
+              id: `lwt-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
+              shop_id: activeShopId,
+              business_type: activeBizType,
+              loan_account_id: entry.loanId,
+              tx_type: 'LOAN_SALE_RECOVERY',
+              amount: entry.revenue,
+              product_id: entry.productId,
+              product_name_snapshot: entry.productName,
+              qty: entry.qty,
+              invoice_id: invoiceId,
+              tx_date: nowIso.slice(0, 10),
+              notes: `Sale recovery (${invoiceNumber}) — Full sale amount returned to Loan Wallet`,
+              created_at: nowIso,
+            });
           }
         }
 
